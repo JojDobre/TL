@@ -6,7 +6,10 @@
    Scope: '/' (súbor je servovaný z /sw.js cez express.static)
    ===================================================================== */
 
-const CACHE = 'tifo-shell-v4';
+importScripts('/js/app-routes.js');
+
+const CACHE = 'tifo-shell-v5';
+const APP_FLAG = 'tifo-app';   // značka „používa sa tu appka" (zapisuje js/app.js)
 
 // Minimálny „app shell": statické assety, ktoré chceme mať k dispozícii aj
 // offline. Zámerne malý zoznam — appka je server-rendered (EJS), takže offline
@@ -36,7 +39,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== APP_FLAG).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -88,7 +91,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req).catch(function () {
         return caches.match('/offline.html').then(function (off) {
-          return off || caches.match('/') || Response.error();
+          return off || Response.error();
         });
       })
     );
@@ -119,25 +122,39 @@ self.addEventListener('push', (event) => {
 });
 
 // ---- NOTIFICATIONCLICK: otvor/zaostri správnu stránku ----
+// Odkazy v notifikáciách sú webové (/rounds/5). Kto používa appku, musí skončiť
+// na obrazovke appky — nové okno by inak nevedelo, že je appka, a ukázalo web.
+const APP_FLAG_DAYS = 30;
+async function usesApp() {
+  try {
+    const hit = await (await caches.open(APP_FLAG)).match('/__app');
+    return !!hit && Date.now() - Number(await hit.text()) < APP_FLAG_DAYS * 864e5;
+  } catch (e) { return false; }
+}
+
+async function openTarget(url) {
+  const windows = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+    .filter((c) => new URL(c.url).origin === self.location.origin);
+  const appWindow = windows.find((c) => new URL(c.url).pathname.startsWith('/app'));
+  let target = url;
+  let client = windows[0];
+  if (appWindow || await usesApp()) {
+    target = self.tifoAppUrl(url) || (url.startsWith('/') && !url.startsWith('/app')
+      ? url.replace(/^([^?#]*)(\?([^#]*))?/, (m, p, q, rest) => p + '?' + (rest ? rest + '&' : '') + 'source=app')
+      : url);
+    client = appWindow;   // cudziu webovú kartu v Chrome na appku nemeň
+  }
+  if (client) {
+    try {
+      // okno, ktoré tento SW nespravuje, sa presmerovať nedá → otvor nové
+      const moved = await client.navigate(target);
+      return await (moved || client).focus();
+    } catch (e) { /* pokračuj novým oknom */ }
+  }
+  return self.clients.openWindow(target);
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || '/notifications';
-
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      // ak je už otvorené okno appky, presmeruj ho a zaostri
-      for (const client of clientList) {
-        try {
-          const u = new URL(client.url);
-          if (u.origin === self.location.origin && 'focus' in client) {
-            client.navigate(target);
-            return client.focus();
-          }
-        } catch (e) { /* ignoruj */ }
-      }
-      // inak otvor nové okno
-      if (self.clients.openWindow) return self.clients.openWindow(target);
-      return null;
-    })
-  );
+  event.waitUntil(openTarget((event.notification.data && event.notification.data.url) || '/notifications'));
 });

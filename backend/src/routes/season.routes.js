@@ -8,10 +8,12 @@ const {
   joinSeason,
   getSeasonLeaderboard,
 } = require('../controllers/season.controller');
+const { attachUser } = require('../middleware/page-auth.middleware');
 const { verifyToken } = require('../middleware/auth.middleware');
 const { validate, seasonRules } = require('../middleware/validate.middleware');
 
 const router = express.Router();
+router.use(attachUser);   // verejné GET: súkromné súťaže vidí len ten, kto má prístup
 
 // Verejné routes
 router.get('/', getAllSeasons);

@@ -4,9 +4,26 @@
 //  - requireLogin: pustí len prihláseného, inak presmeruje na /login
 //  - requireAdmin: pustí len admina, inak na / (alebo /login ak neprihlásený)
 
+// Zapamätá si, kam chcel neprihlásený ísť (napr. pozvánka /join?code=…), aby
+// ho tam prihlásenie alebo registrácia doviedli. Len pri otvorení stránky.
+const RETURN_TTL = 30 * 60 * 1000;
+const rememberReturn = (req) => {
+  if (req.method === 'GET' && !req.originalUrl.startsWith('/api/')) {
+    req.session.returnTo = { url: req.originalUrl.slice(0, 500), at: Date.now() };
+  }
+};
+// Cieľ po prihlásení: zapamätaná adresa na TOMTO webe, inak predvolená.
+const takeReturn = (session, fallback = '/my') => {
+  const r = session.returnTo;
+  delete session.returnTo;
+  if (!r || Date.now() - r.at > RETURN_TTL) return fallback;
+  return /^\/(?![/\\])/.test(r.url) ? r.url : fallback;
+};
+
 // Vyžaduje prihlásenie
 const requireLogin = (req, res, next) => {
   if (!req.session.userId) {
+    rememberReturn(req);
     return res.redirect('/login');
   }
   next();
@@ -15,6 +32,7 @@ const requireLogin = (req, res, next) => {
 // Vyžaduje admin rolu
 const requireAdmin = (req, res, next) => {
   if (!req.session.userId) {
+    rememberReturn(req);
     return res.redirect('/login');
   }
   if (req.session.userRole !== 'admin') {
@@ -57,4 +75,4 @@ const attachUser = (req, res, next) => {
   next();
 };
 
-module.exports = { requireLogin, requireAdmin, apiRequireAdmin, apiRequireLogin, attachUser };
+module.exports = { rememberReturn, takeReturn, requireLogin, requireAdmin, apiRequireAdmin, apiRequireLogin, attachUser };

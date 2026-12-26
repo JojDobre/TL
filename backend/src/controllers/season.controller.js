@@ -10,7 +10,10 @@
 const { Season, User, League, Match, Round, Tip, UserSeason } = require('../models');
 const { v4: uuidv4 } = require('uuid');
 const { ApiError, asyncHandler } = require('../middleware/error.middleware');
-const { tipQualityWeight } = require('../utils/accuracy.util');
+const bcrypt = require('bcrypt');
+const { isSeasonLocked } = require('../utils/season.utils');
+const { loadViewer, canViewSeason } = require('../utils/access.util');
+const { deleteSeason: deleteSeasonDeep } = require('../utils/delete.util');
 const { seasonCounts, seasonLeaderboard } = require('../utils/standings.util');
 
 // 6-znakový alfanumerický kód pozvánky
@@ -24,6 +27,10 @@ const creatorSummary = (creator) => creator ? {
   firstName: creator.firstName, lastName: creator.lastName,
 } : null;
 
+const assertCanView = async (season, req) => {
+  if (!canViewSeason(season, await loadViewer(req.userId))) throw new ApiError(403, 'Táto sezóna je súkromná.');
+};
+
 // GET /api/seasons?type=official|community
 const getAllSeasons = asyncHandler(async (req, res) => {
   const where = {};
@@ -36,8 +43,10 @@ const getAllSeasons = asyncHandler(async (req, res) => {
   });
 
   // doplníme počty líg a účastníkov
-  const counts = await seasonCounts(seasons.map((s) => s.id));
-  const data = seasons.map((season) => {
+  const viewer = await loadViewer(req.userId);
+  const visible = seasons.filter((s) => canViewSeason(s, viewer));
+  const counts = await seasonCounts(visible.map((s) => s.id));
+  const data = visible.map((season) => {
     const c = counts.get(season.id) || {};
     return { ...season.toJSON(), leaguesCount: c.leaguesCount || 0, participantsCount: c.participantsCount || 0 };
   });
@@ -59,6 +68,8 @@ const getSeasonById = asyncHandler(async (req, res) => {
   });
 
   if (!season) throw new ApiError(404, 'Sezóna nebola nájdená.');
+
+  await assertCanView(season, req);
 
   const participantsCount = await season.countParticipants();
 
@@ -162,13 +173,13 @@ const deleteSeason = asyncHandler(async (req, res) => {
     throw new ApiError(403, 'Nemáš oprávnenie vymazať túto sezónu.');
   }
 
-  await season.destroy();
+  await deleteSeasonDeep(season.id);
   res.status(200).json({ success: true, message: 'Sezóna bola úspešne vymazaná.' });
 });
 
 // POST /api/seasons/join
 const joinSeason = asyncHandler(async (req, res) => {
-  const { inviteCode } = req.body;
+  const { inviteCode, password } = req.body;
   const userId = req.userId;
 
   if (!inviteCode) throw new ApiError(400, 'Zadaj kód pozvánky.');
@@ -179,6 +190,11 @@ const joinSeason = asyncHandler(async (req, res) => {
 
   const existing = await UserSeason.findOne({ where: { userId, seasonId: season.id } });
   if (existing) throw new ApiError(400, 'Už si členom tejto sezóny.');
+
+  if (isSeasonLocked(season)) throw new ApiError(400, 'Táto sezóna už skončila.');
+  if (season.hasPassword && !(password && await bcrypt.compare(String(password), season.password || ''))) {
+    throw new ApiError(401, password ? 'Nesprávne heslo sezóny.' : 'Táto sezóna je chránená heslom.');
+  }
 
   // limit účastníkov pre komunitné sezóny
   if (season.type === 'community' && season.participantLimit !== null) {
@@ -203,6 +219,8 @@ const getSeasonLeaderboard = asyncHandler(async (req, res) => {
 
   const season = await Season.findByPk(id);
   if (!season) throw new ApiError(404, 'Sezóna nebola nájdená.');
+
+  await assertCanView(season, req);
 
   // body a presnosť agregované v SQL (len tipy z líg tejto sezóny)
   const leaderboard = (await seasonLeaderboard(id))

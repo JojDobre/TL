@@ -10,6 +10,7 @@ const bcrypt = require('bcrypt');
 const { seasonStatus, isSeasonLocked, canViewSeasonContent } = require('../utils/season.utils');
 const { deleteSeason } = require('../utils/delete.util');
 const { cloneTemplateInto } = require('../utils/league-clone.util');
+const appLeague = require('../utils/app-league');
 const { asyncHandler } = require('../middleware/error.middleware');
 const { seasonCounts, seasonLeaderboard } = require('../utils/standings.util');
 const { leagueDetailPage, manageLeaguePage } = require('./leaguePage.controller');
@@ -478,6 +479,24 @@ const createSeasonSubmit = asyncHandler(async (req, res) => {
   res.redirect('/seasons/' + season.id);
 });
 
+// Pripojenie používa rovnaké pravidlá ako appka (utils/app-league.js).
+const JOIN_MESSAGES = {
+  emptyCode: 'Zadaj ID alebo kód.',
+  notFound: 'Nenašli sme ligu ani sezónu s týmto ID.',
+  needPassword: 'Súťaž je chránená heslom — zadaj ho.',
+  badPassword: 'Nesprávne heslo. Skús to znova.',
+  ended: 'Táto súťaž už skončila.',
+};
+const joinMessage = (e) => JOIN_MESSAGES[e.code] || 'Nepodarilo sa pripojiť. Skús to znova.';
+const joinPageUrl = (code, e) => '/join?code=' + encodeURIComponent(String(code || '').trim())
+  + '&error=' + encodeURIComponent(joinMessage(e)) + (e.needPassword ? '&pw=1' : '');
+// kam po pripojení: turnaj a sezóna na /seasons/:id, bežná liga na /leagues/:id
+async function joinedUrl(r) {
+  if (!r.leagueId) return '/seasons/' + r.seasonId;
+  const season = await Season.findByPk(r.seasonId, { attributes: ['mode'] });
+  return season && season.mode === 'standalone' ? '/seasons/' + r.seasonId : '/leagues/' + r.leagueId;
+}
+
 // POST /seasons/join   (cez invite kód ALEBO id, s heslom ak je súkromná)
 const joinSeasonSubmit = asyncHandler(async (req, res) => {
   const { inviteCode, seasonId, password } = req.body;
@@ -485,94 +504,30 @@ const joinSeasonSubmit = asyncHandler(async (req, res) => {
   // fetch z modalu → JSON odpovede; klasický submit → redirect/render (fallback)
   const wantsJson = (req.headers['x-requested-with'] === 'fetch')
     || (req.headers.accept || '').includes('application/json');
-  if (!userId) {
-    if (wantsJson) return res.status(401).json({ success: false, message: 'Musíš byť prihlásený.' });
-    return res.redirect('/login');
-  }
 
-  // nájdi sezónu podľa id (z detailu) alebo invite kódu (z dialógu)
-  let season = null;
-  if (seasonId) season = await Season.findByPk(seasonId);
-  if (!season && inviteCode) season = await Season.findOne({ where: { inviteCode: (inviteCode || '').toUpperCase() } });
-
-  // FALLBACK: zadaný kód nie je sezóna → skús ho ako join kód LIGY.
-  // Toto rieši standalone turnaje (zobrazené ID je ID ligy) aj bežné ligy.
-  if (!season && inviteCode) {
-    const league = await League.findOne({ where: { joinCode: (inviteCode || '').trim().toUpperCase() } });
-    if (league && league.active) {
-      if (league.hasPassword) {
-        const ok = password && await bcrypt.compare(password, league.password || '');
-        if (!ok) {
-          if (wantsJson) return res.status(401).json({ success: false, needPassword: true, message: password ? 'Nesprávne heslo.' : 'Táto súťaž je chránená heslom — zadaj ho.' });
-          return res.redirect('/leagues/' + league.id);
-        }
-      }
-      const [, created] = await UserLeague.findOrCreate({
-        where: { userId, leagueId: league.id },
-        defaults: { userId, leagueId: league.id, role: 'player', joinedAt: new Date() },
-      });
-      await UserSeason.findOrCreate({
-        where: { userId, seasonId: league.seasonId },
-        defaults: { userId, seasonId: league.seasonId, role: 'player', joinedAt: new Date() },
-      });
-      if (created) {
-        try {
-          const notify = require('../utils/notification.service');
-          const joiner = await User.findByPk(userId, { attributes: ['username'] });
-          await notify.memberJoined(league, userId, joiner ? joiner.username : null);
-        } catch (e) { /* notifikácia nesmie zhodiť pripojenie */ }
-      }
-      // standalone → na detail turnaja (/seasons/:id), bežná liga → na ligu
-      const parent = await Season.findByPk(league.seasonId, { attributes: ['id', 'mode'] });
-      const dest = (parent && parent.mode === 'standalone') ? '/seasons/' + league.seasonId : '/leagues/' + league.id;
-      if (wantsJson) return res.json({ success: true, redirect: dest });
-      return res.redirect(dest);
-    }
-  }
-
-  if (!season) {
-    if (wantsJson) return res.status(404).json({ success: false, message: 'Súťaž sa nenašla. Skontroluj kód.' });
-    return res.redirect('/seasons');
-  }
-
-  // ukončená sezóna — nedá sa pripojiť
-  if (isSeasonLocked(season)) {
-    if (wantsJson) return res.status(400).json({ success: false, message: 'Táto sezóna už skončila.' });
-    return res.redirect('/seasons/' + season.id);
-  }
-
-  // súkromná → over heslo
-  if (season.hasPassword) {
-    const ok = password && await bcrypt.compare(password, season.password || '');
-    if (!ok) {
-      if (wantsJson) return res.status(401).json({ success: false, needPassword: true, message: password ? 'Nesprávne heslo sezóny.' : 'Táto sezóna je chránená heslom — zadaj ho.' });
-      // fallback bez JS: späť na detail s chybou hesla
+  // podľa id (zamknutý detail) alebo kódu (dialóg); kód môže byť aj ID ligy —
+  // samostatné turnaje zobrazujú ID ligy
+  const season = seasonId ? await Season.findByPk(Number(seasonId) || 0) : null;
+  try {
+    const r = season
+      ? await appLeague.joinSeason(userId, season, password)
+      : await appLeague.joinByCode(userId, inviteCode, password);
+    const dest = await joinedUrl(r);
+    return wantsJson ? res.json({ success: true, redirect: dest }) : res.redirect(dest);
+  } catch (e) {
+    if (!(e instanceof appLeague.AppLeagueError)) throw e;
+    if (wantsJson) return res.status(e.status).json({ success: false, needPassword: !!e.needPassword, message: joinMessage(e) });
+    if (season && e.needPassword) {
+      // bez JS: späť na zamknutý detail s chybou hesla
       return res.status(401).render('seasonDetail', {
         season: { ...season.toJSON(), status: seasonStatus(season), locked: true },
-        leagues: [], leaderboard: [], joinError: 'Nesprávne heslo sezóny.',
+        leagues: [], leaderboard: [], joinError: joinMessage(e),
         restricted: true, canManage: false, status: seasonStatus(season),
       });
     }
+    if (season) return res.redirect('/seasons/' + season.id);
+    return res.redirect(joinPageUrl(inviteCode, e));
   }
-
-  await UserSeason.findOrCreate({
-    where: { userId, seasonId: season.id },
-    defaults: { userId, seasonId: season.id, role: 'player', joinedAt: new Date() },
-  });
-
-  // standalone: sezóna má práve jednu ligu — bez členstva v nej sa nedá tipovať,
-  // preto pripojenie cez kód SEZÓNY musí pridať aj členstvo v LIGE
-  if (season.mode === 'standalone') {
-    const lg = await League.findOne({ where: { seasonId: season.id } });
-    if (lg) {
-      await UserLeague.findOrCreate({
-        where: { userId, leagueId: lg.id },
-        defaults: { userId, leagueId: lg.id, role: 'player', joinedAt: new Date() },
-      });
-    }
-  }
-  if (wantsJson) return res.json({ success: true, redirect: '/seasons/' + season.id });
-  res.redirect('/seasons/' + season.id);
 });
 
 // GET /seasons/:id/manage — úprava sezóny (len tvorca/admin)
@@ -893,61 +848,18 @@ const joinPage = asyncHandler(async (req, res) => {
 // POST /join — pripojenie cez kód: skúsi ligu (joinCode) aj sezónu (inviteCode).
 // Jedno pole "code" + voliteľné heslo. Po úspechu presmeruje na detail.
 const joinSubmit = asyncHandler(async (req, res) => {
-  const userId = Number(req.session.userId);
-  if (!userId) return res.redirect('/login');
-
-  const code = (req.body.code || '').trim().toUpperCase();
-  const password = req.body.password || '';
-  if (!code) return res.redirect('/join?error=' + encodeURIComponent('Zadaj ID alebo kód.'));
-
-  const back = (msg, extra) => res.redirect('/join?code=' + encodeURIComponent(code) +
-    '&error=' + encodeURIComponent(msg) + (extra || ''));
-
-  // 1) skús LIGU podľa joinCode
-  const league = await League.findOne({ where: { joinCode: code } });
-  if (league && league.active) {
-    if (league.hasPassword) {
-      const ok = password && await bcrypt.compare(password, league.password || '');
-      if (!ok) return back(password ? 'Nesprávne heslo ligy.' : 'Táto liga je chránená heslom.', '&pw=1');
-    }
-    const [, created] = await UserLeague.findOrCreate({
-      where: { userId, leagueId: league.id },
-      defaults: { userId, leagueId: league.id, role: 'player', joinedAt: new Date() },
-    });
-    await UserSeason.findOrCreate({
-      where: { userId, seasonId: league.seasonId },
-      defaults: { userId, seasonId: league.seasonId, role: 'player', joinedAt: new Date() },
-    });
-    if (created) {
-      try {
-        const notify = require('../utils/notification.service');
-        const joiner = await User.findByPk(userId, { attributes: ['username'] });
-        await notify.memberJoined(league, userId, joiner ? joiner.username : null);
-      } catch (e) { /* notifikácia nesmie zhodiť pripojenie */ }
-    }
-    return res.redirect('/leagues/' + league.id);
+  const { code, password } = req.body;
+  try {
+    const r = await appLeague.joinByCode(Number(req.session.userId), code, password);
+    return res.redirect(await joinedUrl(r));
+  } catch (e) {
+    if (!(e instanceof appLeague.AppLeagueError)) throw e;
+    return res.redirect(joinPageUrl(code, e));
   }
-
-  // 2) skús SEZÓNU podľa inviteCode
-  const season = await Season.findOne({ where: { inviteCode: code } });
-  if (season) {
-    if (isSeasonLocked(season)) return back('Táto sezóna je už ukončená.');
-    if (season.hasPassword) {
-      const ok = password && await bcrypt.compare(password, season.password || '');
-      if (!ok) return back(password ? 'Nesprávne heslo sezóny.' : 'Táto sezóna je chránená heslom.', '&pw=1');
-    }
-    await UserSeason.findOrCreate({
-      where: { userId, seasonId: season.id },
-      defaults: { userId, seasonId: season.id, role: 'player', joinedAt: new Date() },
-    });
-    return res.redirect('/seasons/' + season.id);
-  }
-
-  // 3) kód nenájdený
-  return back('Nenašli sme ligu ani sezónu s týmto ID.');
 });
 
 module.exports = {
+  joinedUrl, joinMessage,
   seasonNews,
   seasonsPage,
   seasonDetailPage,

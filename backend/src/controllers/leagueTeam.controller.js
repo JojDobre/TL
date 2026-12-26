@@ -4,27 +4,16 @@
 // súpisky, vytvoriť custom tím (rovno do súpisky ligy). Custom tím patrí lige
 // (scope=custom, creatorId = používateľ). Z tímov v súpiske sa tvoria zápasy.
 
-const { League, Team, LeagueTeam, Match, Round, User, UserSeason, Sequelize } = require('../models');
+const { League, Season, Team, LeagueTeam, Match, Round, Sequelize } = require('../models');
 const { Op } = Sequelize;
 const { SPORT_CODES, COUNTRY_CODES } = require('../utils/team.constants');
+const { isLeagueManager } = require('./leaguePage.controller');
 const { ApiError, asyncHandler } = require('../middleware/error.middleware');
 
-// správca ligy?
-async function canManageLeague(league, userId) {
-  if (!userId) return false;
-  const user = await User.findByPk(userId);
-  if (user && user.role === 'admin') return true;
-  if (league.creatorId === userId) return true;
-  // tvorca sezóny / admin sezóny
-  const sRole = await UserSeason.findOne({ where: { userId, seasonId: league.seasonId } });
-  if (sRole && sRole.role === 'admin') return true;
-  return false;
-}
-
 async function loadManageableLeague(leagueId, userId) {
-  const league = await League.findByPk(leagueId);
+  const league = await League.findByPk(leagueId, { include: [{ model: Season, attributes: ['id', 'creatorId'] }] });
   if (!league) throw new ApiError(404, 'Liga nebola nájdená.');
-  if (!(await canManageLeague(league, userId))) throw new ApiError(403, 'Nemáš oprávnenie spravovať túto ligu.');
+  if (!(await isLeagueManager(league, userId))) throw new ApiError(403, 'Nemáš oprávnenie spravovať túto ligu.');
   if (league.templateId) throw new ApiError(400, 'Liga zo šablóny — tímy sú prevzaté zo šablóny a nedajú sa meniť.');
   return league;
 }
@@ -132,10 +121,10 @@ const updateCustomTeam = asyncHandler(async (req, res) => {
   }
   const name = (req.body.name || '').trim();
   if (!name) throw new ApiError(400, 'Názov tímu je povinný.');
-  const teamType = req.body.teamType === 'national' ? 'national' : 'club';
+  const teamType = ['national', 'club', 'individual'].includes(req.body.teamType) ? req.body.teamType : 'club';
   let sport = null;
   const country = req.body.country && COUNTRY_CODES.includes(req.body.country) ? req.body.country : null;
-  if (teamType === 'club') sport = req.body.sport && SPORT_CODES.includes(req.body.sport) ? req.body.sport : null;
+  if (teamType !== 'national') sport = req.body.sport && SPORT_CODES.includes(req.body.sport) ? req.body.sport : null;
   const logo = (req.body.logo || '').trim() || null;
 
   team.name = name; team.teamType = teamType; team.sport = sport; team.country = country; team.logo = logo;

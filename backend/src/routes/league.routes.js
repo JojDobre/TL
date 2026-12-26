@@ -13,9 +13,10 @@ const {
   deleteLeague,
   getLeagueLeaderboard,
 } = require('../controllers/league.controller');
-const { apiRequireLogin } = require('../middleware/page-auth.middleware');
+const { apiRequireLogin, attachUser } = require('../middleware/page-auth.middleware');
 
 const router = express.Router();
+router.use(attachUser);   // verejné GET: súkromné súťaže vidí len ten, kto má prístup
 
 // Verejné
 router.get('/', getAllLeagues);

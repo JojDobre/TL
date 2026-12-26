@@ -7,6 +7,7 @@
 const { Round, League, Season, Match, Team, Tip, User, UserSeason, UserLeague } = require('../models');
 const { isSeasonLocked } = require('../utils/season.utils');
 const { asyncHandler } = require('../middleware/error.middleware');
+const { canViewLeagueId } = require('../utils/access.util');
 const { leaderboardWithUsers } = require('../utils/standings.util');
 
 const DEFAULT_SCORING = { exactScore: 10, correctGoals: 1, correctWinner: 3, goalDifference: 2 };
@@ -46,6 +47,8 @@ const roundDetailPage = asyncHandler(async (req, res) => {
     }],
   });
   if (!round) return res.status(404).render('error-page', { message: 'Kolo nebolo nájdené.' });
+  // kolo súkromnej sezóny vidí len ten, kto vidí jej ligu
+  if (!(await canViewLeagueId(round.leagueId, req.userId))) return res.redirect(round.League && round.League.seasonId ? '/seasons/' + round.League.seasonId : '/seasons');
 
   const league = round.League;
   const scoring = (league && league.scoringSystem) || DEFAULT_SCORING;
@@ -54,15 +57,8 @@ const roundDetailPage = asyncHandler(async (req, res) => {
   const isManager = await canManageRound(league, meId);
   const revealAll = status === 'finished' || isManager;
 
-  // členstvo v lige — len člen (alebo manažér) môže tipovať / zadávať skóre
-  let isMember = false;
-  if (meId) {
-    if (isManager) isMember = true;
-    else {
-      const ul = await UserLeague.findOne({ where: { userId: meId, leagueId: league.id } });
-      isMember = !!ul;
-    }
-  }
+  // tipovať smie len člen ligy — ani správca bez členstva nie (tip.controller)
+  const isMember = !!meId && !!(await UserLeague.findOne({ where: { userId: meId, leagueId: league.id } }));
 
   // zápasy kola s tímami
   const matches = await Match.findAll({
@@ -177,6 +173,8 @@ const roundResultsPage = asyncHandler(async (req, res) => {
     }],
   });
   if (!round) return res.status(404).render('error-page', { message: 'Kolo nebolo nájdené.' });
+  // kolo súkromnej sezóny vidí len ten, kto vidí jej ligu
+  if (!(await canViewLeagueId(round.leagueId, req.userId))) return res.redirect(round.League && round.League.seasonId ? '/seasons/' + round.League.seasonId : '/seasons');
 
   const league = round.League;
   const scoring = (league && league.scoringSystem) || DEFAULT_SCORING;

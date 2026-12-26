@@ -157,6 +157,20 @@ async function propagateMatchDelete(sourceMatchId) {
   return { matches: clones.length, tips };
 }
 
+// Kolo zmazané zo ŠABLÓNY sa zmaže aj z klonov (so zápasmi a ich tipmi).
+// Vlastné kolá, do ktorých si hráč len vybral niektorý zápas, ostanú —
+// zmizne z nich iba ten zápas. Vracia počet zmazaných kôl.
+async function propagateRoundDelete(sourceRound) {
+  const clones = await findCloneRounds(sourceRound);
+  const matches = await Match.findAll({ where: { roundId: sourceRound.id }, attributes: ['id'] });
+  for (const m of matches) await propagateMatchDelete(m.id);
+  for (const clone of clones) {
+    if (await Match.count({ where: { roundId: clone.id } })) continue;
+    await clone.destroy();
+  }
+  return clones.length;
+}
+
 // Nové kolo pridané do ŠABLÓNY (napr. automatickou synchronizáciou programu)
 // sa vytvorí aj vo všetkých ligách naklonovaných z tejto šablóny.
 // Zápasy kola sa doplnia cez propagateMatchCreate. Vracia počet nových kôl.
@@ -181,6 +195,7 @@ async function propagateRoundCreate(sourceRound) {
 }
 
 module.exports = {
+  propagateRoundDelete,
   propagateRoundCreate,
   propagateRoundSchedule,
   propagateMatchTime,
