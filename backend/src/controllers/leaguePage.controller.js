@@ -11,6 +11,7 @@ const { deleteLeague } = require('../utils/delete.util');
 const { SPORTS, COUNTRIES } = require('../utils/team.constants');
 const { asyncHandler } = require('../middleware/error.middleware');
 const { leagueLeaderboard } = require('../utils/standings.util');
+const { adminMayLeave, stopCompeting } = require('../utils/stop-competing');
 const notify = require('../utils/notification.service');
 const achievements = require('../utils/achievement.engine');
 
@@ -177,6 +178,10 @@ const leagueDetailPage = asyncHandler(async (req, res) => {
     isMember: !!myMembership,
     isSeasonMember,
     isCreator: league.creatorId === meId,
+    mySeasonCard: req._standaloneView && myMembership && league.Season
+      ? await require('./appPage.controller')._internal.seasonShareFor(require('../utils/app-i18n').forLang('sk'), meId, league.Season).then((r) => (r ? r.card : null)).catch(() => null)
+      : null,
+    adminCanLeave: req.session.userRole === 'admin' && league.type === 'official',
     teamsCount: await league.countTeams(),
     myRank,
     myPoints,
@@ -351,14 +356,19 @@ const createLeagueSubmit = asyncHandler(async (req, res) => {
     isTemplate: markTemplate,
   });
 
-  await UserLeague.findOrCreate({
-    where: { userId, leagueId: league.id },
-    defaults: { userId, leagueId: league.id, role: 'admin', joinedAt: new Date() },
-  });
-  await UserSeason.findOrCreate({
-    where: { userId, seasonId },
-    defaults: { userId, seasonId, role: 'player', joinedAt: new Date() },
-  });
+  // oficiálnu ligu admin spravuje aj bez členstva — súťaží v nej, len ak
+  // zaškrtol „Súťažím aj ja“
+  const creatorPlays = !(leagueType === 'official' && user.role === 'admin') || req.body.creatorPlays === 'on';
+  if (creatorPlays) {
+    await UserLeague.findOrCreate({
+      where: { userId, leagueId: league.id },
+      defaults: { userId, leagueId: league.id, role: 'admin', joinedAt: new Date() },
+    });
+    await UserSeason.findOrCreate({
+      where: { userId, seasonId },
+      defaults: { userId, seasonId, role: 'player', joinedAt: new Date() },
+    });
+  }
 
   // ak je liga zo šablóny → naklonuj kolá a zápasy zo šablóny
   if (template) {
@@ -528,11 +538,47 @@ const deleteLeagueSubmit = asyncHandler(async (req, res) => {
   res.redirect('/seasons/' + seasonId);
 });
 
+// POST /leagues/:id/joker — zapnúť/vypnúť žolíka (správca ligy)
+const jokerSubmit = asyncHandler(async (req, res) => {
+  const userId = Number(req.session.userId);
+  const league = await League.findByPk(req.params.id, { include: [{ model: Season, attributes: ['id', 'creatorId', 'mode'] }] });
+  if (!league) return res.redirect('/seasons');
+  if (!(await isLeagueManager(league, userId))) {
+    return res.status(403).render('error-page', { message: 'Nemáš oprávnenie upraviť túto ligu.' });
+  }
+  const on = req.body.jokerEnabled === 'on' || req.body.jokerEnabled === 'true';
+  league.jokerEnabled = on;
+  await league.save();
+  // vypnutie: zruš žolíky na zápasoch, ktoré ešte nie sú vyhodnotené (už
+  // pridelené dvojnásobné body ostávajú)
+  if (!on) {
+    const rounds = await Round.findAll({ where: { leagueId: league.id }, attributes: ['id'] });
+    if (rounds.length) {
+      const open = await Match.findAll({
+        where: { roundId: { [Sequelize.Op.in]: rounds.map((r) => r.id) }, status: { [Sequelize.Op.ne]: 'finished' } },
+        attributes: ['id'],
+      });
+      if (open.length) await Tip.update({ isJoker: false }, { where: { matchId: { [Sequelize.Op.in]: open.map((m) => m.id) }, isJoker: true }, hooks: false });
+    }
+  }
+  const back = league.Season && league.Season.mode === 'standalone' ? `/seasons/${league.seasonId}/manage` : `/leagues/${league.id}/manage`;
+  res.redirect(back + '?saved=joker#scoring');
+});
+
 // POST /leagues/:id/leave
 const leaveLeagueSubmit = asyncHandler(async (req, res) => {
   const userId = Number(req.session.userId);
   const league = await League.findByPk(req.params.id);
   if (!league) return res.redirect('/seasons');
+  // admin, ktorý oficiálnu súťaž založil, z nej môže odísť (ďalej ju spravuje,
+  // ale nesúťaží — zmažú sa aj jeho tipy, aby nebol v rebríčku)
+  const me = await User.findByPk(userId, { attributes: ['id', 'role'] });
+  if (adminMayLeave(me, league)) {
+    const parent = await Season.findByPk(league.seasonId, { attributes: ['id', 'mode'] });
+    const standalone = parent && parent.mode === 'standalone';
+    await stopCompeting(userId, standalone ? { seasonId: league.seasonId } : { leagueIds: [league.id] });
+    return res.redirect(standalone ? '/seasons/' + league.seasonId : '/leagues/' + league.id);
+  }
   if (league.creatorId === userId) {
     return res.status(400).render('error-page', { message: 'Zakladateľ nemôže opustiť ligu — môžeš ju zmazať.' });
   }
@@ -683,4 +729,4 @@ const manageLeaguePage = asyncHandler(async (req, res) => {
   });
 });
 
-module.exports = { isLeagueManager, leagueDetailPage, joinLeagueSubmit, createLeaguePage, createLeagueSubmit, editLeaguePage, editLeagueSubmit, deleteLeagueSubmit, leaveLeagueSubmit, leagueMembersPage, leagueMemberAction, endLeagueSubmit, manageLeaguePage };
+module.exports = { jokerSubmit, isLeagueManager, leagueDetailPage, joinLeagueSubmit, createLeaguePage, createLeagueSubmit, editLeaguePage, editLeagueSubmit, deleteLeagueSubmit, leaveLeagueSubmit, leagueMembersPage, leagueMemberAction, endLeagueSubmit, manageLeaguePage };
