@@ -144,6 +144,30 @@ test('pozvánka prežije prihlásenie (web aj appka)', async () => {
   }
 });
 
+test('pozvánka prežije aj prihlásenie cez Google', async (t) => {
+  process.env.GOOGLE_CLIENT_ID = 'test-id'; process.env.GOOGLE_CLIENT_SECRET = 'test-secret';
+  t.after(() => { delete process.env.GOOGLE_CLIENT_ID; delete process.env.GOOGLE_CLIENT_SECRET; });
+  const profile = { iss: 'accounts.google.com', aud: 'test-id', sub: 'google-lucia', email: 'lucia@tiperliga.sk', email_verified: true };
+  const idToken = `x.${Buffer.from(JSON.stringify(profile)).toString('base64url')}.x`;
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ id_token: idToken }) }));
+  const { callback } = require('../src/controllers/googleAuth.controller');
+  const session = { googleState: 's', googleNext: '/my', returnTo: { url: '/join?code=OPENLA', at: Date.now() } };
+  const req = { query: { state: 's', code: 'c' }, protocol: 'http', get: () => 'localhost', session };
+  session.regenerate = (cb) => { req.session = { save: (done) => done() }; cb(); };
+  const to = await new Promise((resolve, reject) => { callback(req, { redirect: resolve, status: () => ({ render: (p, d) => reject(new Error(d.error)) }) }); });
+  assert.equal(to, '/join?code=OPENLA');
+  assert.equal(req.session.userId, await f.user('lucia'));
+});
+
+test('kolo so súbojom sa dá zmazať', async () => {
+  const u = await as('jana');
+  const r = await f.round(f.openA, { name: 'So súbojom' });
+  await f.db.Duel.create({ roundId: r.id, challengerId: await f.user('peter'), opponentId: await f.user('marek'), status: 'pending' });
+  const d = await u.request('DELETE', `/api/rounds/${r.id}`);
+  assert.equal(d.status, 200, d.text);
+  assert.equal(await f.db.Duel.count({ where: { roundId: r.id } }), 0);
+});
+
 test('prihlásenie: prázdne polia nie sú chyba 500, session ID sa zmení', async () => {
   const c = new Client(server.base);
   await c.get('/login');
@@ -292,7 +316,7 @@ test('stránky sa vykreslia bez chyby 500', async () => {
     '/blog', '/navody', '/admin', '/admin/users', '/admin/competitions', '/admin/teams', '/admin/templates', '/seasons/create', `/leagues/create?season=${f.open.id}`,
     `/leagues/${f.openA.id}/manage`, `/leagues/${f.openA.id}/edit`, `/seasons/${f.open.id}/manage`, `/seasons/${f.cup.id}`, `/seasons/${f.cup.id}/manage`, `/seasons/${f.open.id}/leaderboard`,
     `/rounds/${f.openRound.id}`, `/rounds/${f.openRound.id}/results`, `/rounds/${f.openRound.id}/evaluate`, `/rounds/${f.openRound.id}/edit`,
-    '/app/home', '/app/tipovat', '/app/rebricky', '/app/rebricky/celkovo', '/app/notifikacie', '/app/profil', '/app/pridat', `/app/kolo/${f.openRound.id}`]) {
+    '/app/home', '/app/tipovat', '/app/rebricky', '/app/rebricky/celkovo', '/app/notifikacie', '/app/profil', '/app/pridat', '/app/suboje', `/app/kolo/${f.openRound.id}`]) {
     const r = await u.get(url);
     assert.equal(r.status, 200, `${url} → ${r.status} ${r.location || ''}`);
   }

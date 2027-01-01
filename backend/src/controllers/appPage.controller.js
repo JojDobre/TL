@@ -112,6 +112,41 @@ function useLang(req, res) {
   return L;
 }
 
+// ZDIEĽANIE: spoločné popisky štýlov kariet a skrátený rebríček (top 5 + ja)
+function shareLabels(L) {
+  return {
+    pick: L.t('share.pick'), shareNow: L.t('share.short'), myTips: L.t('share.myTips'), ptsShort: L.t('common.pts'),
+    place: L.t('share.place'), playersW: L.t('share.playersW'), exactShort: L.t('share.exactShort'),
+    variants: { classic: L.t('share.v.classic'), minimal: L.t('share.v.minimal'), matches: L.t('share.v.matches'), rank: L.t('share.v.rank'), square: L.t('share.v.square'), duel: L.t('share.v.duel'), duelLight: L.t('share.v.light'), season: L.t('share.v.season'), seasonLight: L.t('share.v.light') },
+  };
+}
+// SEZÓNNE ZHRNUTIE → údaje pre kartu (štýl „season“) a blok na obrazovke
+async function seasonShareFor(L, meId, season) {
+  if (!season) return null;
+  const sum = await require('../utils/season-summary.util').seasonSummary(meId, season.id).catch(() => null);
+  if (!sum) return null;
+  return {
+    ...sum,
+    card: {
+      variant: 'season', season: season.name, initials: initials(season.name), grad: grad(season.name), url: 'https://tifo.sk',
+      points: sum.points, rank: sum.rank, players: sum.players, exact: sum.exact, accuracy: sum.accuracy,
+      rounds: sum.rounds, tips: sum.tips, best: sum.best, team: sum.team,
+      labels: {
+        ...shareLabels(L), yearIn: L.t('ssum.title'), pts: L.tn(sum.points, 'point'), rank: L.t('share.rankSeason'),
+        exact: L.t('share.exact'), accuracy: L.t('ssum.accuracy'), roundsW: L.tn(sum.rounds, 'roundPlayed'), tips: L.tn(sum.tips, 'tip'),
+        bestRound: L.t('ssum.best'), favTeam: L.t('ssum.team'), cta: L.t('share.cta'),
+        text: L.t('ssum.text', { p: sum.points, s: season.name }),
+      },
+    },
+  };
+}
+function shareBoard(board) {
+  const top = board.slice(0, 5).map((r) => ({ rank: r.rank, name: r.name, pts: r.points, me: !!r.me }));
+  const me = board.find((r) => r.me);
+  if (me && me.rank > 5) top.push({ gap: true }, { rank: me.rank, name: me.name, pts: me.points, me: true });
+  return top;
+}
+
 // prihlásenie pre appku — neprihlásený ide na úvodné obrazovky
 function appLogin(req, res, next) {
   if (!req.session || !req.session.userId) { rememberReturn(req); return res.redirect('/app/welcome'); }
@@ -225,7 +260,7 @@ async function openMatches(meId) {
   if (!leagueIds.length) return [];
   const rounds = await Round.findAll({
     where: { leagueId: leagueIds, startDate: { [Op.lte]: now }, endDate: { [Op.gt]: now } },
-    include: [{ model: League, attributes: ['id', 'name', 'ended', 'image'], include: [{ model: Season, attributes: ['id', 'name', 'ended', 'endDate', 'startDate'] }] }],
+    include: [{ model: League, attributes: ['id', 'name', 'ended', 'image', 'jokerEnabled'], include: [{ model: Season, attributes: ['id', 'name', 'ended', 'endDate', 'startDate'] }] }],
   });
   const openRounds = rounds.filter((r) => !isLeagueLocked(r.League));
   if (!openRounds.length) return [];
@@ -239,9 +274,10 @@ async function openMatches(meId) {
     order: [['matchTime', 'ASC']],
   });
   const tips = matches.length
-    ? await Tip.findAll({ where: { userId: meId, matchId: matches.map((m) => m.id) }, attributes: ['matchId', 'homeScore', 'awayScore', 'winner'] })
+    ? await Tip.findAll({ where: { userId: meId, matchId: matches.map((m) => m.id) }, attributes: ['matchId', 'homeScore', 'awayScore', 'winner', 'isJoker'] })
     : [];
   const tipBy = new Map(tips.map((t) => [t.matchId, t]));
+  const lockedJoker = await require('../utils/joker.util').lockedJokerRounds(meId, openRounds.filter((r) => r.League.jokerEnabled).map((r) => r.id), now);
   return matches.map((m) => {
     const r = roundById.get(m.roundId);
     const deadline = new Date(Math.min(new Date(m.matchTime).getTime(), new Date(r.endDate).getTime()));
@@ -263,6 +299,7 @@ async function openMatches(meId) {
       away: { name: m.awayTeam ? m.awayTeam.name : '?', abbr: teamAbbr(m.awayTeam), logo: m.awayTeam && m.awayTeam.logo, grad: grad(m.awayTeam && m.awayTeam.name) },
       tip: t ? { home: t.homeScore, away: t.awayScore, winner: t.winner } : null,
       tipped,
+      joker: r.League.jokerEnabled ? { active: !!(t && t.isJoker), locked: lockedJoker.has(r.id) } : null,
     };
   }).filter((m) => m.deadline > now).sort((a, b) => a.deadline - b.deadline);
 }
@@ -609,7 +646,10 @@ const liga = asyncHandler(async (req, res) => {
   const s = league.scoringSystem || { exactScore: 10, correctWinner: 3, goalDifference: 2, correctGoals: 1 };
   const meIdx = top.findIndex((r) => r.user.id === meId);
 
+  // turnaj (samostatná liga) = sezóna s jednou ligou → zhrnutie sezóny tu
+  const mySeason = access.member && season && season.mode === 'standalone' ? await seasonShareFor(req.L, meId, season) : null;
   res.render('app/liga', {
+    mySeason,
     title: league.name, screen: 'liga', appTab: 'home',
     league: {
       id: league.id, name: league.name, image: league.image || (season && season.image) || null,
@@ -621,6 +661,8 @@ const liga = asyncHandler(async (req, res) => {
       locked: !access.ok,
       hasPassword: !!league.hasPassword,
       creator: league.creatorId === meId,
+      // admin, ktorý oficiálnu ligu založil, v nej môže prestať súťažiť
+      stopCompeting: league.creatorId === meId && league.type === 'official' && req.session.userRole === 'admin',
       joinCode: access.ok ? league.joinCode : null,
       description: access.ok ? (league.description || '') : '',
       seasonId: league.seasonId,
@@ -691,6 +733,12 @@ const kolo = asyncHandler(async (req, res) => {
 
   const open = [];
   const done = [];
+  // žolík: povolený v lige? je už nasadený na zápase, ktorý sa začal?
+  const jokerOn = !!league.jokerEnabled;
+  const jokerLocked = jokerOn && [...mine.values()].some((t) => {
+    const mm = matches.find((x) => x.id === t.matchId);
+    return t.isJoker && mm && (mm.status !== 'scheduled' || new Date(Math.min(new Date(mm.matchTime), new Date(round.endDate))) <= now);
+  });
   matches.forEach((m) => {
     const t = mine.get(m.id);
     const deadline = new Date(Math.min(new Date(m.matchTime).getTime(), new Date(round.endDate).getTime()));
@@ -700,6 +748,7 @@ const kolo = asyncHandler(async (req, res) => {
       open.push({
         id: m.id, type: m.tipType, home: team(m.homeTeam), away: team(m.awayTeam),
         tip: t ? { home: t.homeScore, away: t.awayScore, winner: t.winner } : null, tipped,
+        joker: jokerOn ? { active: !!(t && t.isJoker), locked: jokerLocked } : null,
         soon: ms < 3 * 3600 * 1000, when: ms < 3 * 3600 * 1000 ? `${hm(deadline)} · ${untilLabel(ms, L)}` : whenLabel(deadline, now, L),
       });
       return;
@@ -708,14 +757,19 @@ const kolo = asyncHandler(async (req, res) => {
     // tipy ostatných až po začiatku zápasu (dovtedy by sa dali odpísať)
     const os = started ? (others.get(m.id) || []).map((o) => ({
       name: userName(o.User), initials: userInitials(o.User), image: o.User && o.User.profileImage, color: avColor(o.userId),
-      tip: tipText(m.tipType, o), points: o.points,
+      tip: tipText(m.tipType, o), points: o.points, joker: !!o.isJoker,
     })).sort((a, b) => (b.points || 0) - (a.points || 0)) : [];
+    // ako tipovali ostatní — až po začiatku zápasu
+    const crowd = started ? require('../utils/crowd.util').crowdStats(m, [...(others.get(m.id) || []), ...(t ? [t] : [])]) : null;
     done.push({
+      crowd,
+      lone: !!(crowd && m.tipType === 'exact_score' && crowd.exactCount === 1 && crowd.exactIds[0] === meId),
       id: m.id, type: m.tipType, home: team(m.homeTeam), away: team(m.awayTeam),
       state: m.status === 'finished' ? 'finished' : (m.status === 'canceled' ? 'canceled' : (started ? 'live' : 'waiting')),
       result: m.status === 'finished' && m.homeScore != null ? `${m.homeScore}:${m.awayScore}` : null,
       when: dt.fmtDate(m.matchTime) + ' · ' + hm(m.matchTime),
       myTip: tipText(m.tipType, t), myPoints: t && m.status === 'finished' ? (t.points || 0) : null,
+      myJoker: !!(t && t.isJoker),
       others: os,
     });
   });
@@ -729,7 +783,41 @@ const kolo = asyncHandler(async (req, res) => {
   const s = league.scoringSystem || { exactScore: 10, correctWinner: 3, goalDifference: 2, correctGoals: 1 };
   const season = league.Season;
 
+  // ZDIEĽANIE VÝSLEDKU (obrázok do story) — keď mám aspoň jeden vyhodnotený tip
+  const finishedMine = matches.filter((m) => m.status === 'finished' && mine.has(m.id));
+  let share = null;
+  if (access.member && finishedMine.length) {
+    const base = (t) => (t.isJoker ? Math.floor((t.points || 0) / 2) : (t.points || 0));
+    const exact = finishedMine.filter((m) => m.tipType === 'exact_score' && base(mine.get(m.id)) >= (s.exactScore || 10)).length;
+    share = {
+      league: league.name, round: round.name, initials: initials(league.name), grad: grad(league.name),
+      points: myPoints, rank: meRow ? meRow.rank : null, players: board.length,
+      exact, hits: finishedMine.filter((m) => (mine.get(m.id).points || 0) > 0).length,
+      tips: mine.size, joker: [...mine.values()].some((t) => t.isJoker),
+      code: league.hasPassword ? null : league.joinCode,
+      url: 'https://tifo.sk',
+      matches: finishedMine.map((m) => {
+        const tp = mine.get(m.id); const b = base(tp);
+        const full = m.tipType === 'exact_score' ? b >= (s.exactScore || 10) : (tp.points || 0) > 0;
+        return {
+          home: m.homeTeam ? m.homeTeam.name : '?', away: m.awayTeam ? m.awayTeam.name : '?',
+          result: m.homeScore != null ? `${m.homeScore}:${m.awayScore}` : null, tip: tipText(m.tipType, tp),
+          pts: tp.points || 0, joker: !!tp.isJoker, hit: full ? 'exact' : ((tp.points || 0) > 0 ? 'part' : 'miss'),
+        };
+      }),
+      board: shareBoard(board),
+      labels: {
+        ...shareLabels(L),
+        got: L.t('share.got'), pts: L.tn(myPoints, 'point'), rank: L.t('share.rank'),
+        exact: L.t('share.exact'), hits: L.t('share.hits'), tips: L.tn(mine.size, 'tip'),
+        joker: L.t('share.joker'), cta: L.t('share.cta'), code: L.t('share.code'),
+        text: L.t('share.text', { p: myPoints, r: round.name }),
+      },
+    };
+  }
+
   res.render('app/kolo', {
+    share,
     title: round.name, screen: 'kolo', appTab: 'home',
     round: {
       id: round.id, name: round.name, description: round.description || '', status,
@@ -740,7 +828,7 @@ const kolo = asyncHandler(async (req, res) => {
       grad: grad(league.name), initials: initials(league.name), member: access.member, locked,
     },
     isManager, canEdit: isManager && !league.templateId,
-    canTip, open, done,
+    canTip, open, done, jokerOn,
     total: open.length + done.length,
     tippedOpen: open.filter((m) => m.tipped).length,
     myPoints, myRank: meRow ? meRow.rank : null,
@@ -784,8 +872,9 @@ const sezona = asyncHandler(async (req, res) => {
       inviteCode: canView ? season.inviteCode : null,
     },
     isMember, isCreator, canManage, canCreateLeague, locked: !canView,
+    stopCompeting: isCreator && isAdmin && season.type === 'official',
   };
-  if (!canView) return res.render('app/sezona', { ...base, leagues: [], board: [], news: [], rules: '', participants: 0, myRank: null, myPoints: 0 });
+  if (!canView) return res.render('app/sezona', { ...base, mySeason: null, leagues: [], board: [], news: [], rules: '', participants: 0, myRank: null, myPoints: 0 });
 
   const ids = leagues.map((l) => l.id);
   const [memberRows, myRows, participants, board, news] = await Promise.all([
@@ -801,6 +890,7 @@ const sezona = asyncHandler(async (req, res) => {
   const meRow = rows.find((r) => r.me);
   res.render('app/sezona', {
     ...base,
+    mySeason: isMember ? await seasonShareFor(req.L, meId, season) : null,
     leagues: leagues.map((l) => ({
       id: l.id, name: l.name, image: l.image || season.image || null, grad: grad(l.name), initials: initials(l.name),
       players: cnt.get(l.id) || 0, member: mineSet.has(l.id), ended: isLeagueLocked(l),
@@ -818,7 +908,7 @@ const sezona = asyncHandler(async (req, res) => {
 const NOTI_GROUPS = {
   tipy: ['deadline', 'new_round'],
   vysledky: ['result', 'canceled'],
-  ligy: ['member', 'season'],
+  ligy: ['member', 'season', 'duel'],
   ostatne: ['achievement', 'admin', 'sysadmin'],
 };
 const notifikacie = asyncHandler(async (req, res) => {
@@ -950,5 +1040,5 @@ const apiCreate = asyncHandler(async (req, res) => {
 
 module.exports = {
   appLogin, entry, welcome, home, tipovat, rebricky, rebricek, liga, kolo, sezona, notifikacie, profil, pridat, apiJoin, apiCreate,
-  _internal: { initials, teamAbbr, untilLabel, whenLabel, sparkPath, pl },
+  _internal: { initials, teamAbbr, untilLabel, whenLabel, sparkPath, pl, shareLabels, shareBoard, grad, useLang, seasonShareFor },
 };

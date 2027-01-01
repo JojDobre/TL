@@ -21,7 +21,7 @@ const {
   templatesListPage, templateCreate, templateEditPage,
   templateUpdateMeta, templateDelete, templateEvaluatePage,
 } = require('../controllers/adminTemplate.controller');
-const { leagueDetailPage, joinLeagueSubmit, createLeaguePage, createLeagueSubmit, editLeaguePage, editLeagueSubmit, deleteLeagueSubmit, leaveLeagueSubmit, leagueMembersPage, leagueMemberAction, endLeagueSubmit, manageLeaguePage } = require('../controllers/leaguePage.controller');
+const { leagueDetailPage, joinLeagueSubmit, createLeaguePage, createLeagueSubmit, editLeaguePage, editLeagueSubmit, deleteLeagueSubmit, leaveLeagueSubmit, jokerSubmit, leagueMembersPage, leagueMemberAction, endLeagueSubmit, manageLeaguePage } = require('../controllers/leaguePage.controller');
 const { roundDetailPage, roundResultsPage } = require('../controllers/roundPage.controller');
 const { createRoundPage, createRoundSubmit, editRoundPage } = require('../controllers/roundPageCreate.controller');
 const { createMatchesPage } = require('../controllers/matchPage.controller');
@@ -80,6 +80,10 @@ router.get('/ads.txt', adsTxt);
 // Auth (mutujúce POST-y majú rate limiting proti brute-force)
 router.get('/login', loginPage);
 router.post('/login', loginLimiter, loginSubmit);
+// prihlásenie / registrácia cez Google (zobrazí sa len s GOOGLE_CLIENT_ID/SECRET)
+const googleAuth = require('../controllers/googleAuth.controller');
+router.get('/auth/google', loginLimiter, googleAuth.start);
+router.get('/auth/google/callback', loginLimiter, googleAuth.callback);
 router.get('/register', registerPage);
 router.post('/register', registerLimiter, registerSubmit);
 router.get('/forgot-password', forgotPasswordPage);
@@ -128,6 +132,7 @@ router.get('/leagues/:id/edit', requireLogin, editLeaguePage);
 router.post('/leagues/:id/edit', requireLogin, editLeagueSubmit);
 router.post('/leagues/:id/delete', requireLogin, deleteLeagueSubmit);
 router.post('/leagues/:id/leave', requireLogin, leaveLeagueSubmit);
+router.post('/leagues/:id/joker', requireLogin, jokerSubmit);
 router.get('/leagues/:id/members', requireLogin, leagueMembersPage);
 router.post('/leagues/:id/members/:userId', requireLogin, leagueMemberAction);
 router.post('/leagues/:id/end', requireLogin, endLeagueSubmit);
@@ -182,6 +187,13 @@ router.get('/app/sezona/:id', appCtl.appLogin, appCtl.sezona);
 router.get('/app/notifikacie', appCtl.appLogin, appCtl.notifikacie);
 router.get('/app/profil', appCtl.appLogin, appCtl.profil);
 router.get('/app/pridat', appCtl.appLogin, appCtl.pridat);
+// súboje 1 na 1
+const duelCtl = require('../controllers/duel.controller');
+router.get('/app/suboje', appCtl.appLogin, duelCtl.list);
+router.get('/app/suboj/novy', appCtl.appLogin, duelCtl.newPage);
+router.get('/app/suboj/:id', appCtl.appLogin, duelCtl.detail);
+router.post('/api/duels', apiRequireLogin, duelCtl.apiCreate);
+router.post('/api/duels/:id/:action', apiRequireLogin, duelCtl.apiAction);
 router.post('/api/app/join', apiRequireLogin, appCtl.apiJoin);
 router.post('/api/app/leagues', apiRequireLogin, appCtl.apiCreate);
 
