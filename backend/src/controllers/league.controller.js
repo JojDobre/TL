@@ -15,7 +15,9 @@ const bcrypt = require('bcrypt');
 const { v4: uuidv4 } = require('uuid');
 const { ApiError, asyncHandler } = require('../middleware/error.middleware');
 const { tipQualityWeight } = require('../utils/accuracy.util');
-const notify = require('../utils/notification.service');
+const appLeague = require('../utils/app-league');
+const { deleteLeague: deleteLeagueDeep } = require('../utils/delete.util');
+const { loadViewer, canViewLeague, canViewLeagueId, SEASON_ACCESS_ATTRS } = require('../utils/access.util');
 const achievements = require('../utils/achievement.engine');
 
 const LEAGUE_LIMITS = { player: 5, vip: 10 }; // admin = bez limitu
@@ -59,11 +61,12 @@ const getAllLeagues = asyncHandler(async (req, res) => {
 
   const leagues = await League.findAll({
     where,
-    include: [{ model: Season, attributes: ['id', 'name', 'type', 'image'] }],
+    include: [{ model: Season, attributes: ['id', 'name', 'type', 'image', ...SEASON_ACCESS_ATTRS] }],
     order: [['createdAt', 'DESC']],
   });
 
-  const data = await Promise.all(leagues.map(async (league) => {
+  const viewer = await loadViewer(req.userId);
+  const data = await Promise.all(leagues.filter((l) => canViewLeague(l, viewer)).map(async (league) => {
     const roundsCount = await Round.count({ where: { leagueId: league.id } });
     let membersCount = 0;
     try { membersCount = await league.countMembers(); } catch { /* nič */ }
@@ -87,6 +90,7 @@ const getLeagueById = asyncHandler(async (req, res) => {
   });
 
   if (!league) throw new ApiError(404, 'Liga nebola nájdená.');
+  if (!(await canViewLeagueId(league.id, req.userId))) throw new ApiError(403, 'Táto liga je súkromná.');
 
   const rounds = await Promise.all((league.Rounds || []).map(async (round) => {
     const matchesCount = await Match.count({ where: { roundId: round.id } });
@@ -174,6 +178,10 @@ const createLeague = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, message: 'Liga bola úspešne vytvorená.', data: sanitizeLeague(newLeague) });
 });
 
+const JOIN_ERRORS = {
+  notFound: 'Liga s týmto ID nebola nájdená.', ended: 'Táto liga už skončila.',
+  needPassword: 'Táto liga je chránená heslom.', badPassword: 'Nesprávne heslo ligy.',
+};
 // POST /api/leagues/join   body: { joinCode, password? }
 const joinLeague = asyncHandler(async (req, res) => {
   const { joinCode, password } = req.body;
@@ -181,32 +189,13 @@ const joinLeague = asyncHandler(async (req, res) => {
 
   if (!joinCode || !joinCode.trim()) throw new ApiError(400, 'Zadaj ID ligy.');
 
-  const league = await League.findOne({ where: { joinCode: joinCode.trim().toUpperCase() } });
-  if (!league) throw new ApiError(404, 'Liga s týmto ID nebola nájdená.');
-  if (!league.active) throw new ApiError(400, 'Táto liga nie je aktívna.');
-
-  // ak je liga chránená heslom, over ho
-  if (league.hasPassword) {
-    if (!password) throw new ApiError(401, 'Táto liga je chránená heslom.');
-    const ok = await bcrypt.compare(password, league.password || '');
-    if (!ok) throw new ApiError(401, 'Nesprávne heslo ligy.');
+  const league = await League.findOne({ where: { joinCode: appLeague.normalizeCode(joinCode) }, include: [{ model: Season }] });
+  let joined;
+  try { joined = await appLeague.joinLeague(Number(userId), league, password); } catch (e) {
+    if (!(e instanceof appLeague.AppLeagueError)) throw e;
+    throw new ApiError(e.status, JOIN_ERRORS[e.code] || 'Nepodarilo sa pripojiť.');
   }
-
-  // už člen?
-  const uid = Number(userId);
-  const existing = await UserLeague.findOne({ where: { userId: uid, leagueId: league.id } });
-  if (existing) throw new ApiError(400, 'Už si členom tejto ligy.');
-
-  // pripoj do ligy + do sezóny (ak ešte nie je)
-  await UserLeague.create({ userId: uid, leagueId: league.id, role: 'player', joinedAt: new Date() });
-  await UserSeason.findOrCreate({
-    where: { userId: uid, seasonId: league.seasonId },
-    defaults: { userId: uid, seasonId: league.seasonId, role: 'player', joinedAt: new Date() },
-  });
-
-  // notifikácia ostatným členom ligy o novom hráčovi
-  const joiner = await User.findByPk(uid, { attributes: ['username'] });
-  await notify.memberJoined(league, uid, joiner ? joiner.username : null);
+  if (!joined.created) throw new ApiError(400, 'Už si členom tejto ligy.');
 
   res.status(200).json({
     success: true,
@@ -272,7 +261,10 @@ const deleteLeague = asyncHandler(async (req, res) => {
     throw new ApiError(403, 'Nemáš oprávnenie vymazať túto ligu.');
   }
 
-  await league.destroy();
+  if (league.isTemplate && await League.count({ where: { templateId: league.id } })) {
+    throw new ApiError(400, 'Túto šablónu nemožno zmazať — existujú ligy, ktoré z nej vznikli.');
+  }
+  await deleteLeagueDeep(league.id);
   res.status(200).json({ success: true, message: 'Liga bola úspešne vymazaná.' });
 });
 
@@ -282,6 +274,7 @@ const getLeagueLeaderboard = asyncHandler(async (req, res) => {
 
   const league = await League.findByPk(id);
   if (!league) throw new ApiError(404, 'Liga nebola nájdená.');
+  if (!(await canViewLeagueId(league.id, req.userId))) throw new ApiError(403, 'Táto liga je súkromná.');
 
   const exactScore = (league.scoringSystem && league.scoringSystem.exactScore) || DEFAULT_SCORING.exactScore;
 

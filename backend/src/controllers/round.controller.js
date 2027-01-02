@@ -17,7 +17,10 @@ const notify = require('../utils/notification.service');
 // Parsovanie dátumov z formulárov v slovenskej zóne (viď utils/datetime.util.js)
 const { parseLocalInput } = require('../utils/datetime.util');
 // Propagácia termínov zo šablóny do klonov (viď utils/round-propagate.util.js)
-const { propagateRoundSchedule } = require('../utils/round-propagate.util');
+const { propagateRoundSchedule, propagateRoundDelete } = require('../utils/round-propagate.util');
+
+const { isLeagueLocked } = require('../utils/league.utils');
+const { loadViewer, canViewLeague, canViewLeagueId, SEASON_ACCESS_ATTRS } = require('../utils/access.util');
 
 const DEFAULT_EXACT = 10;
 
@@ -38,6 +41,15 @@ const canManageRound = async (round, userId) => {
   return false;
 };
 
+// smie pozerajúci sa vidieť ligu kola? (403 pri súkromnej sezóne)
+const assertCanView = async (leagueId, req) => {
+  if (!(await canViewLeagueId(leagueId, req.userId))) throw new ApiError(403, 'Táto súťaž je súkromná.');
+};
+// kolá prevzaté zo šablóny sa ručne nemenia
+const assertEditable = (league) => {
+  if (league && league.templateId) throw new ApiError(400, 'Liga zo šablóny — kolá spravuje administrátor v oficiálnej lige.');
+};
+
 // GET /api/rounds?leagueId=
 const getAllRounds = asyncHandler(async (req, res) => {
   const where = {};
@@ -45,13 +57,16 @@ const getAllRounds = asyncHandler(async (req, res) => {
 
   const rounds = await Round.findAll({
     where,
-    include: [{ model: League, attributes: ['id', 'name', 'seasonId'] }],
+    include: [{ model: League, attributes: ['id', 'name', 'seasonId', 'creatorId'], include: [{ model: Season, attributes: SEASON_ACCESS_ATTRS }] }],
     order: [['startDate', 'ASC']],
   });
+  const viewer = await loadViewer(req.userId);
+  const visible = rounds.filter((r) => r.League && canViewLeague(r.League, viewer));
 
-  const data = await Promise.all(rounds.map(async (round) => {
+  const data = await Promise.all(visible.map(async (round) => {
     const matchesCount = await Match.count({ where: { roundId: round.id } });
-    return { ...round.toJSON(), matchesCount };
+    const { Season: _season, ...league } = round.League.toJSON();
+    return { ...round.toJSON(), League: league, matchesCount };
   }));
 
   res.status(200).json({ success: true, data });
@@ -78,6 +93,7 @@ const getRoundById = asyncHandler(async (req, res) => {
   });
 
   if (!round) throw new ApiError(404, 'Kolo nebolo nájdené.');
+  await assertCanView(round.leagueId, req);
 
   const meId = Number(req.userId) || null;
   const afterDeadline = new Date(round.endDate) <= new Date();
@@ -104,6 +120,7 @@ const getRoundLeaderboard = asyncHandler(async (req, res) => {
 
   const round = await Round.findByPk(id, { include: [{ model: League, attributes: ['scoringSystem'] }] });
   if (!round) throw new ApiError(404, 'Kolo nebolo nájdené.');
+  await assertCanView(round.leagueId, req);
 
   const exactScore = (round.League && round.League.scoringSystem && round.League.scoringSystem.exactScore) || DEFAULT_EXACT;
 
@@ -164,13 +181,16 @@ const createRound = asyncHandler(async (req, res) => {
   if (!leagueId) throw new ApiError(400, 'Chýba liga, do ktorej kolo patrí.');
   if (!startDate || !endDate) throw new ApiError(400, 'Zadaj začiatok aj koniec tipovania.');
 
-  const league = await League.findByPk(leagueId, { include: [{ model: Season, attributes: ['id', 'creatorId'] }] });
+  const league = await League.findByPk(leagueId, { include: [{ model: Season, attributes: ['id', 'creatorId', 'ended', 'endDate'] }] });
   if (!league) throw new ApiError(404, 'Liga nebola nájdená.');
 
   const fakeRound = { League: league, leagueId: league.id };
   if (!(await canManageRound(fakeRound, userId))) {
     throw new ApiError(403, 'Nemáš oprávnenie vytvoriť kolo v tejto lige.');
   }
+
+  assertEditable(league);
+  if (isLeagueLocked(league)) throw new ApiError(400, 'Liga je ukončená — nedajú sa pridávať nové kolá.');
 
   // Dátumy z <input type="datetime-local"> prichádzajú bez zóny — parseLocalInput
   // ich vyhodnotí ako slovenský čas (inak by server v UTC posunul uzávierku).
@@ -206,6 +226,7 @@ const updateRound = asyncHandler(async (req, res) => {
   if (!(await canManageRound(round, userId))) {
     throw new ApiError(403, 'Nemáš oprávnenie upraviť toto kolo.');
   }
+  assertEditable(round.League);
 
   // výsledné dátumy (nové alebo pôvodné) a validácia, že koniec je po začiatku
   const newStart = startDate ? parseLocalInput(startDate) : new Date(round.startDate);
@@ -252,12 +273,17 @@ const deleteRound = asyncHandler(async (req, res) => {
   if (!(await canManageRound(round, userId))) {
     throw new ApiError(403, 'Nemáš oprávnenie vymazať toto kolo.');
   }
+  assertEditable(round.League);
 
   // kolo s tipmi sa nedá zmazať (ochrana dát)
   const hasTips = await Tip.findOne({ include: [{ model: Match, where: { roundId: id }, required: true }] });
   if (hasTips) {
     throw new ApiError(400, 'Kolo nemožno vymazať, pretože už obsahuje tipy.');
   }
+
+  // kolo ŠABLÓNY zmizne aj z klonov — inak by v nich ostali zápasy, ktoré už
+  // nikto nevyhodnotí
+  if (round.League && round.League.isTemplate) await propagateRoundDelete(round);
 
   // zmaž zápasy kola a potom kolo
   await Match.destroy({ where: { roundId: id } });

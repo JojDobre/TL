@@ -13,9 +13,9 @@ module.exports = (sequelize, DataTypes) => {
   }, { tableName: 'duels', timestamps: true });
 
   Duel.associate = (models) => {
-    Duel.belongsTo(models.Round, { foreignKey: 'roundId' });
-    Duel.belongsTo(models.User, { as: 'challenger', foreignKey: 'challengerId' });
-    Duel.belongsTo(models.User, { as: 'opponent', foreignKey: 'opponentId' });
+    Duel.belongsTo(models.Round, { foreignKey: 'roundId', onDelete: 'CASCADE' });
+    Duel.belongsTo(models.User, { as: 'challenger', foreignKey: 'challengerId', onDelete: 'CASCADE' });
+    Duel.belongsTo(models.User, { as: 'opponent', foreignKey: 'opponentId', onDelete: 'CASCADE' });
   };
   return Duel;
 };

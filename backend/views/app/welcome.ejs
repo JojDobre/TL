@@ -1,7 +1,7 @@
 <%- include('_head') %>
-<script>try { if (localStorage.getItem('tifo-onboarded')) location.replace('/login'); } catch (e) {}</script>
+<script>try { if (localStorage.getItem('tifo-onboarded')) location.replace('/login?source=app'); } catch (e) {}</script>
 <div class="a-onb">
-  <div class="skip"><a href="/login" data-onb-skip><%= t('onb.skip') %></a></div>
+  <div class="skip"><a href="/login?source=app" data-onb-skip><%= t('onb.skip') %></a></div>
   <div class="slides">
     <section class="slide">
       <div class="art"><img src="/branding/identity/tifo-mascot-512.webp" alt="<%= t('onb.mascot') %>"></div>
@@ -28,8 +28,8 @@
   </div>
   <div class="dots"><i class="on"></i><i></i><i></i></div>
   <div class="foot">
-    <button class="a-btn gold" type="button" data-onb-next data-done="/register"><%= t('onb.continue') %></button>
-    <div class="alt"><%= t('onb.have') %> <a href="/login" data-onb-skip><%= t('onb.login') %></a></div>
+    <button class="a-btn gold" type="button" data-onb-next data-done="/register?source=app"><%= t('onb.continue') %></button>
+    <div class="alt"><%= t('onb.have') %> <a href="/login?source=app" data-onb-skip><%= t('onb.login') %></a></div>
   </div>
 </div>
 <%- include('_foot') %>

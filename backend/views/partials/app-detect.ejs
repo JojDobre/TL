@@ -5,40 +5,30 @@
     ostane webom; cookie by sa s Chrome zdieľala). %>
 <%- include('app-lang') %>
 <script>
+<%- include('../../public/js/app-routes.js') %>
 (function () {
-  try {
-    var d = document.documentElement, s = window.sessionStorage;
-    if (/[?&](source|src)=(twa|pwa|app)\b/.test(location.search)) s.setItem('tifo-app', '1');
-    var app = s.getItem('tifo-app') === '1'
-      || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
-      || window.navigator.standalone === true
-      || document.referrer.indexOf('android-app://') === 0;
-    if (!app) return;
-    s.setItem('tifo-app', '1');
-    d.classList.add('is-app');
-    var lang = window.tifoLang();
-    // plynulé prechody medzi stránkami ako na obrazovkách appky (obe strany
-    // prechodu ho musia mať zapnutý, inak ho prehliadač zruší s chybou)
-    var vt = document.createElement('style');
-    vt.textContent = '@view-transition { navigation: auto; }';
-    document.head.appendChild(vt);
-    if (lang === 'en') d.lang = 'en';
-    // webová úvodka a „Centrum" majú v appke vlastnú obrazovku
-    var p = location.pathname;
-    if (p === '/' || p === '/my') location.replace('/app');
-    // pozvánka do ligy (tifo.sk/join?code=…) sa v appke otvorí na obrazovke Ligy
-    else if (p === '/join') location.replace('/app/pridat' + location.search);
-    // jedna obrazovka na jednu vec: web stránky, ktoré majú v appke vlastnú
-    // (rovnaké funkcie), sa v appke otvoria na appkovej obrazovke
-    else if (p === '/profile') location.replace('/app/profil');
-    else if (p === '/notifications') location.replace('/app/notifikacie');
-    else if (p === '/moje-tipy') location.replace('/app/tipovat');
-    else if (p === '/leaderboards') location.replace('/app/rebricky');
-    else if (/^\/leagues\/\d+\/?$/.test(p)) location.replace('/app/liga/' + p.split('/')[2]);
-    else if (/^\/rounds\/\d+(\/results)?\/?$/.test(p)) location.replace('/app/kolo/' + p.split('/')[2]);
-    else if (/^\/seasons\/\d+\/leaderboard\/?$/.test(p)) location.replace('/app/sezona/' + p.split('/')[2] + '#rebricek');
-    else if (/^\/seasons\/\d+\/?$/.test(p)) location.replace('/app/sezona/' + p.split('/')[2]);
-    else if (/^\/seasons\/\d+\/zapasy\/?$/.test(p)) location.replace('/app/tipovat?sezona=' + p.split('/')[2]);
-  } catch (e) { /* bez sessionStorage ostáva web */ }
+  var d = document.documentElement;
+  // sessionStorage môže byť zakázané (vyhodí chybu) — appka sa rozpozná aj bez neho
+  function flag(set) {
+    try { if (set) sessionStorage.setItem('tifo-app', '1'); return sessionStorage.getItem('tifo-app') === '1'; } catch (e) { return false; }
+  }
+  var app = /[?&](source|src)=(twa|pwa|app)\b/.test(location.search)
+    || flag()
+    || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || window.navigator.standalone === true
+    || document.referrer.indexOf('android-app://') === 0;
+  if (!app) return;
+  flag(true);
+  d.classList.add('is-app');
+  // plynulé prechody medzi stránkami ako na obrazovkách appky (obe strany
+  // prechodu ho musia mať zapnutý, inak ho prehliadač zruší s chybou)
+  var vt = document.createElement('style');
+  vt.textContent = '@view-transition { navigation: auto; }';
+  document.head.appendChild(vt);
+  if (window.tifoLang && window.tifoLang() === 'en') d.lang = 'en';
+  // jedna obrazovka na jednu vec: web stránka, ktorá má v appke vlastnú
+  // obrazovku, sa v appke otvorí na nej (chybové stránky ostávajú)
+  var to = window.tifoAppUrl(location.pathname + location.search);
+  if (to && to !== location.pathname) location.replace(to);
 })();
 </script>

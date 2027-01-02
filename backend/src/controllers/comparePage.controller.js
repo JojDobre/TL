@@ -79,7 +79,7 @@ const comparePage = asyncHandler(async (req, res) => {
   const otherId = Number(req.query.with);
 
   if (!otherId || otherId === meId) {
-    return res.status(400).render('error-page', { message: 'Vyber hráča, s ktorým sa chceš porovnať.' });
+    return res.redirect('/leaderboards');   // tu si hráča vyberie
   }
 
   const [me, other] = await Promise.all([

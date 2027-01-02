@@ -7,6 +7,7 @@
 const { League, Season, Round, User, UserSeason, UserLeague } = require('../models');
 const { asyncHandler } = require('../middleware/error.middleware');
 const { isLeagueLocked } = require('../utils/league.utils');
+const { parseLocalInput } = require('../utils/datetime.util');
 
 async function canManageLeague(league, userId) {
   if (!userId) return false;
@@ -67,9 +68,10 @@ const createRoundSubmit = asyncHandler(async (req, res) => {
   if (!name || !name.trim()) return renderErr('Názov kola je povinný.');
   if (!startDate || !endDate) return renderErr('Zadaj otvorenie aj uzávierku tipovania.');
 
-  const start = new Date(startDate);
-  const end = new Date(endDate);
-  if (isNaN(start) || isNaN(end)) return renderErr('Neplatný formát dátumu.');
+  // datetime-local je bez zóny → slovenský čas (server beží v UTC)
+  const start = parseLocalInput(startDate);
+  const end = parseLocalInput(endDate);
+  if (!start || !end) return renderErr('Neplatný formát dátumu.');
   if (end <= start) return renderErr('Uzávierka musí byť po otvorení tipovania.');
 
   const round = await Round.create({

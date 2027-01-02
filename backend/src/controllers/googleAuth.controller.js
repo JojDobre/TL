@@ -17,6 +17,7 @@
 const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const { User, Sequelize } = require('../models');
+const { takeReturn } = require('../middleware/page-auth.middleware');
 
 const { Op } = Sequelize;
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -89,7 +90,8 @@ const callback = async (req, res) => {
   if (!expected || !req.query.state || req.query.state !== expected || !req.query.code) {
     return fail(req, res, 'Prihlásenie cez Google vypršalo. Skús to znova.');
   }
-  const next = req.session.googleNext || '/my';
+  // pozvánka či stránka, z ktorej prihlásenie začalo (rovnako ako pri hesle)
+  const next = takeReturn(req.session, req.session.googleNext || '/my');
 
   let profile;
   try {

@@ -10,6 +10,8 @@ const {
   Achievement, UserAchievement, Sequelize,
 } = require('../models');
 const { asyncHandler } = require('../middleware/error.middleware');
+const { rememberReturn } = require('../middleware/page-auth.middleware');
+const { loadViewer, canViewLeague, SEASON_ACCESS_ATTRS } = require('../utils/access.util');
 const {
   standings, leaderboardWithUsers, roundCounts, accuracyOf, cached, precomputed, leagueStandingsMap, leagueLeaderboard, officialLeagueIds, leagueRankHistory,
 } = require('../utils/standings.util');
@@ -147,7 +149,7 @@ function shareBoard(board) {
 
 // prihlásenie pre appku — neprihlásený ide na úvodné obrazovky
 function appLogin(req, res, next) {
-  if (!req.session || !req.session.userId) return res.redirect('/app/welcome');
+  if (!req.session || !req.session.userId) { rememberReturn(req); return res.redirect('/app/welcome'); }
   useLang(req, res);
   return next();
 }
@@ -305,7 +307,11 @@ async function openMatches(meId) {
 // ── obrazovky ────────────────────────────────────────────────────────────────
 
 // GET /app — vstup appky
-const entry = (req, res) => res.redirect(req.session && req.session.userId ? '/app/home' : '/app/welcome');
+const entry = (req, res) => {
+  if (req.session && req.session.userId) return res.redirect('/app/home');
+  rememberReturn(req);   // po prihlásení späť do appky, nie na web
+  return res.redirect('/app/welcome');
+};
 
 // GET /app/welcome — úvodné obrazovky (len pri prvom spustení)
 const welcome = (req, res) => {
@@ -484,15 +490,18 @@ const rebricky = asyncHandler(async (req, res) => {
   res.render('app/rebricky', { title: req.L.t('title.ranks'), screen: 'rebricky', appTab: 'rank', active, ended });
 });
 
-// prístup k rebríčku/lige: člen, admin, alebo verejná súťaž
+// prístup k rebríčku/lige; seasonLocked = najprv treba vstúpiť do sezóny,
+// inak ok:false znamená, že si heslo pýta samotná liga
 async function canSeeLeague(league, meId) {
-  const member = await UserLeague.findOne({ where: { userId: meId, leagueId: league.id } });
+  const [member, viewer] = await Promise.all([
+    UserLeague.findOne({ where: { userId: meId, leagueId: league.id } }), loadViewer(meId),
+  ]);
   if (member) return { ok: true, member: true };
-  const me = await User.findByPk(meId, { attributes: ['role'] });
-  if (me && me.role === 'admin') return { ok: true, member: false };
+  // súkromná sezóna: jej člen ligy vidí (inak by sa do nich nemal ako pripojiť)
+  if (!canViewLeague(league, viewer)) return { ok: false, member: false, seasonLocked: true };
   const s = league.Season;
-  const isPublic = !league.hasPassword && !(s && (s.hasPassword || s.hidden));
-  return { ok: isPublic, member: false };
+  const manager = viewer.admin || league.creatorId === meId || !!(s && s.creatorId === meId);
+  return { ok: manager || !league.hasPassword, member: false };
 }
 
 // GET /app/rebricky/:id — rebríček ligy (alebo "celkovo" = oficiálne ligy za rok)
@@ -514,7 +523,7 @@ const rebricek = asyncHandler(async (req, res) => {
     if (period === 'celkovo') prevOpts = { ...opts, roundEndBefore: weekAgo };
   } else {
     leagueId = Number(req.params.id);
-    const league = await League.findByPk(leagueId, { include: [{ model: Season, attributes: ['id', 'hasPassword', 'hidden'] }] });
+    const league = await League.findByPk(leagueId, { include: [{ model: Season, attributes: SEASON_ACCESS_ATTRS }] });
     if (!league) return res.redirect('/app/rebricky');
     const access = await canSeeLeague(league, meId);
     if (!access.ok) return res.redirect(`/app/liga/${leagueId}`);
@@ -589,7 +598,7 @@ const liga = asyncHandler(async (req, res) => {
   const season = league.Season;
   // súkromná/skrytá SEZÓNA → zamknutá obrazovka sezóny (pole na heslo);
   // liga len s heslom → appková obrazovka so zámkom a pripojením cez heslo
-  if (!access.ok && season && (season.hasPassword || season.hidden)) return res.redirect(`/app/sezona/${season.id}`);
+  if (access.seasonLocked) return res.redirect(`/app/sezona/${season.id}`);
   const now = new Date();
   const canManage = await require('./leaguePage.controller').isLeagueManager(league, meId);
 
@@ -834,8 +843,6 @@ const sezona = asyncHandler(async (req, res) => {
   const season = await Season.findByPk(req.params.id);
   if (!season) return res.redirect('/app/home');
   const leagues = await League.findAll({ where: { seasonId: season.id, isTemplate: false }, order: [['createdAt', 'ASC']] });
-  // samostatná liga (turnaj) = sezóna s jedinou ligou → obrazovka ligy
-  if (season.mode === 'standalone' && leagues.length) return res.redirect(`/app/liga/${leagues[0].id}`);
 
   const [membership, me] = await Promise.all([
     UserSeason.findOne({ where: { userId: meId, seasonId: season.id } }),
@@ -849,6 +856,12 @@ const sezona = asyncHandler(async (req, res) => {
   const ended = status === 'ended';
   const canCreateLeague = !ended && (canManage || !!(membership && membership.role === 'admin'));
   const canView = canViewSeasonContent(season, { isMember, isCreator, isGlobalAdmin: isAdmin });
+  // samostatná liga (turnaj) = sezóna s jedinou ligou → obrazovka ligy.
+  // Zamknutá sezóna ostáva tu (pole na heslo) — liga by poslala späť sem.
+  if (season.mode === 'standalone' && leagues.length) {
+    const access = await canSeeLeague(Object.assign(leagues[0], { Season: season }), meId);
+    if (!access.seasonLocked) return res.redirect(`/app/liga/${leagues[0].id}`);
+  }
 
   const base = {
     title: season.name, screen: 'sezona', appTab: 'home',
@@ -880,7 +893,8 @@ const sezona = asyncHandler(async (req, res) => {
     mySeason: isMember ? await seasonShareFor(req.L, meId, season) : null,
     leagues: leagues.map((l) => ({
       id: l.id, name: l.name, image: l.image || season.image || null, grad: grad(l.name), initials: initials(l.name),
-      players: cnt.get(l.id) || 0, member: mineSet.has(l.id), ended: isLeagueLocked(l), hasPassword: !!l.hasPassword,
+      players: cnt.get(l.id) || 0, member: mineSet.has(l.id), ended: isLeagueLocked(l),
+      hasPassword: !!l.hasPassword, joinCode: l.hasPassword ? null : l.joinCode,
     })),
     board: rows.slice(0, 100), meRow: meRow && meRow.rank > 100 ? meRow : null,
     myRank: meRow ? meRow.rank : null, myPoints: meRow ? meRow.points : 0,
@@ -992,7 +1006,7 @@ function appLeagueFail(req, res, e) {
   const msg = L.t('join.err.' + e.code, { n: e.limit });
   return res.status(e.status || 400).json({ success: false, code: e.code, needPassword: !!e.needPassword, message: msg });
 }
-const leagueDest = (r) => (r.leagueId ? `/app/liga/${r.leagueId}` : `/seasons/${r.seasonId}`);
+const leagueDest = (r) => (r.leagueId ? `/app/liga/${r.leagueId}` : `/app/sezona/${r.seasonId}`);
 
 // POST /api/app/join { code, password } | { leagueId }
 const apiJoin = asyncHandler(async (req, res) => {

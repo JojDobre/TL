@@ -16,11 +16,12 @@ const {
 const { apiRequireLogin, attachUser } = require('../middleware/page-auth.middleware');
 
 const router = express.Router();
+router.use(attachUser);   // verejné GET: súkromné súťaže vidí len ten, kto má prístup
 
 // Verejné (leaderboard verejný; detail s voliteľným userom kvôli tipom)
 router.get('/', getAllRounds);
 router.get('/:id/leaderboard', getRoundLeaderboard);
-router.get('/:id', attachUser, getRoundById);
+router.get('/:id', getRoundById);
 
 // Chránené (prihlásený)
 router.post('/', apiRequireLogin, createRound);

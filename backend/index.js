@@ -49,6 +49,9 @@ const SESSION_SECRET = process.env.SESSION_SECRET || 'zmen-ma';
 // za nginx reverse proxy — aby secure cookie a req.protocol fungovali správne
 app.set('trust proxy', 1);
 
+// heslá (ani zahashované) nikdy neposielame v JSON odpovediach
+app.set('json replacer', (key, value) => (key === 'password' ? undefined : value));
+
 // ---- EJS view engine ----
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
@@ -193,6 +196,7 @@ app.use(session({
 app.use(provideCsrfToken);
 
 // ---- sprístupnenie prihláseného používateľa všetkým šablónam ----
+app.use(require('./src/middleware/active-user.middleware'));
 app.use(async (req, res, next) => {
   // Formátovanie dátumov v slovenskej zóne (Europe/Bratislava) bez ohľadu na to,
   // v akej zóne beží server. Šablóny majú volať tieto helpery namiesto

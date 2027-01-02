@@ -67,7 +67,7 @@
     <% }); %>
   <% } %>
     <a class="bt add a-press" href="/app/pridat"><svg class="i"><use href="#i-users"/></svg><span><%= t('home.joinCode') %></span></a>
-    <a class="bt add a-press" href="/app/pridat?tab=vytvorit"><svg class="i"><use href="#i-plus"/></svg><span><%= t('home.create') %></span></a>
+    <a class="bt add a-press" href="/seasons/create"><svg class="i"><use href="#i-plus"/></svg><span><%= t('home.create') %></span></a>
   </div>
   <% if (seasonsTotal > seasons.length) { %><a class="a-btn ghost" style="margin-top:10px" href="/app/rebricky"><%= t('home.allSeasons', { n: seasonsTotal }) %></a><% } %>
   <button type="button" class="a-howto a-press" data-tour-open><svg class="i"><use href="#i-info"/></svg><span><%= t('home.howItWorks') %></span><svg class="i" width="16" height="16"><use href="#i-chev"/></svg></button>

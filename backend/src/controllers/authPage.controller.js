@@ -10,16 +10,23 @@ const bcrypt = require('bcrypt');
 const { User, PasswordResetToken, Sequelize } = require('../models');
 const Op = Sequelize.Op;
 const { sendPasswordResetEmail } = require('../services/email.service');
+const { takeReturn } = require('../middleware/page-auth.middleware');
 
 // Platnosť reset odkazu v minútach (rozumný kompromis medzi pohodlím a bezpečnosťou).
 const RESET_TOKEN_MINUTES = 60;
 
-// pomocník: uloží prihláseného používateľa do session
-function setSession(req, user) {
+// pomocník: prihlási používateľa v NOVEJ session (staré ID sa zahodí, aby sa
+// prihlásenie nedalo prevziať podstrčenou cookie) a vráti, kam má ísť ďalej
+async function startSession(req, user) {
+  const next = takeReturn(req.session);
+  await new Promise((resolve, reject) => req.session.regenerate((e) => (e ? reject(e) : resolve())));
   req.session.userId = user.id;
   req.session.userRole = user.role;
   req.session.userName = user.username || [user.firstName, user.lastName].filter(Boolean).join(' ');
+  return next;
 }
+
+const text = (v) => (typeof v === 'string' ? v : '');
 
 // pomocník: zahashuje surový token (rovnaký postup pri uložení aj pri overení)
 function hashToken(rawToken) {
@@ -28,13 +35,13 @@ function hashToken(rawToken) {
 
 // GET /login
 const loginPage = (req, res) => {
-  if (req.session.userId) return res.redirect('/seasons');
+  if (req.session.userId) return res.redirect('/my');
   res.render('login', { error: null, oldEmail: '' });
 };
 
 // GET /forgot-password — stránka so žiadosťou o obnovu hesla.
 const forgotPasswordPage = (req, res) => {
-  if (req.session.userId) return res.redirect('/seasons');
+  if (req.session.userId) return res.redirect('/my');
   // sent=false → zobrazí sa fáza so vstupom e-mailu (fáza 1)
   res.render('forgot-password', { sent: false, error: null });
 };
@@ -45,7 +52,7 @@ const forgotPasswordPage = (req, res) => {
 // odpoveď ("ak účet existuje, poslali sme odkaz"). Tým neumožníme útočníkovi
 // zistiť, ktoré e-maily sú zaregistrované (account enumeration).
 const forgotPasswordSubmit = async (req, res) => {
-  const { email } = req.body;
+  const email = text(req.body.email).trim();
   try {
     if (email) {
       const user = await User.findOne({ where: { email } });
@@ -92,7 +99,7 @@ const forgotPasswordSubmit = async (req, res) => {
 // GET /reset-password?token=... — stránka na nastavenie nového hesla.
 // Overí token a podľa platnosti zobrazí formulár alebo chybový stav.
 const resetPasswordPage = async (req, res) => {
-  const rawToken = req.query.token || '';
+  const rawToken = text(req.query.token);
   const validToken = await isResetTokenValid(rawToken);
   res.render('reset-password', {
     token: rawToken,
@@ -103,7 +110,9 @@ const resetPasswordPage = async (req, res) => {
 
 // POST /reset-password — overí token a uloží nové heslo.
 const resetPasswordSubmit = async (req, res) => {
-  const { token, password, confirmPassword } = req.body;
+  const token = text(req.body.token);
+  const password = text(req.body.password);
+  const { confirmPassword } = req.body;
 
   try {
     // Validácia hesla na backende (frontend validáciu nestačí dôverovať).
@@ -177,7 +186,11 @@ async function isResetTokenValid(rawToken) {
 // POST /login
 const loginSubmit = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = text(req.body.email).trim();
+    const password = text(req.body.password);
+    if (!email || !password) {
+      return res.status(400).render('login', { error: 'Zadaj e-mail alebo prezývku aj heslo.', oldEmail: email });
+    }
     // prihlásenie cez e-mail ALEBO prezývku (pole sa volá "email" ale berieme oboje)
     const user = await User.findOne({
       where: { [Op.or]: [{ email }, { username: email }] },
@@ -192,25 +205,31 @@ const loginSubmit = async (req, res) => {
     if (user.active === false) {
       return res.status(403).render('login', { error: 'Tvoj účet je zablokovaný.', oldEmail: email });
     }
-    setSession(req, user);
-    res.redirect('/my');
+    res.redirect(await startSession(req, user));
   } catch (err) {
-    res.status(500).render('login', { error: 'Chyba pri prihlásení. Skús znova.', oldEmail: req.body.email || '' });
+    console.error('[login] chyba:', err);
+    res.status(500).render('login', { error: 'Chyba pri prihlásení. Skús znova.', oldEmail: text(req.body.email) });
   }
 };
 
 // GET /register
 const registerPage = (req, res) => {
-  if (req.session.userId) return res.redirect('/seasons');
+  if (req.session.userId) return res.redirect('/my');
   res.render('register', { error: null });
 };
 
 // POST /register
 const registerSubmit = async (req, res) => {
   try {
-    const { username, email, password, firstName, lastName } = req.body;
+    const { firstName, lastName } = req.body;
+    const username = text(req.body.username).trim();
+    const email = text(req.body.email).trim();
+    const password = text(req.body.password);
     if (!username || !email || !password) {
       return res.status(400).render('register', { error: 'Vyplň prezývku, e-mail aj heslo.' });
+    }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      return res.status(400).render('register', { error: 'Zadaj platný e-mail.' });
     }
     if (password.length < 8) {
       return res.status(400).render('register', { error: 'Heslo musí mať aspoň 8 znakov.' });
@@ -223,16 +242,17 @@ const registerSubmit = async (req, res) => {
     const user = await User.create({
       username, email, password: hashed, firstName, lastName, role: 'player',
     });
-    setSession(req, user);
-    res.redirect('/my');
+    res.redirect(await startSession(req, user));
   } catch (err) {
+    console.error('[register] chyba:', err);
     res.status(500).render('register', { error: 'Chyba pri registrácii. Skús znova.' });
   }
 };
 
-// GET /logout
+// GET /logout  (?source=app → späť na úvod appky, nie na web)
 const logout = (req, res) => {
-  req.session.destroy(() => res.redirect('/seasons'));
+  const dest = req.query.source === 'app' ? '/app/welcome' : '/seasons';
+  req.session.destroy(() => res.redirect(dest));
 };
 
 module.exports = {

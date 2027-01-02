@@ -13,7 +13,7 @@ const { Match, Round, Team, League, Season, User, UserSeason, Sequelize, Tip, Us
 const { Op } = Sequelize;
 const { ApiError, asyncHandler } = require('../middleware/error.middleware');
 const { isLeagueLocked } = require('../utils/league.utils');
-const notify = require('../utils/notification.service');
+const { loadViewer, canViewLeague, canViewLeagueId, SEASON_ACCESS_ATTRS } = require('../utils/access.util');
 // Parsovanie času z formulárov v slovenskej zóne (viď utils/datetime.util.js)
 const { parseLocalInput } = require('../utils/datetime.util');
 // Propagácia času zápasu zo šablóny do klonov
@@ -73,26 +73,32 @@ const getAllMatches = asyncHandler(async (req, res) => {
   const matches = await Match.findAll({
     where,
     include: [
-      { model: Round, attributes: ['id', 'name', 'leagueId'] },
+      { model: Round, attributes: ['id', 'name', 'leagueId'], include: [{ model: League, attributes: ['id', 'creatorId', 'seasonId'], include: [{ model: Season, attributes: SEASON_ACCESS_ATTRS }] }] },
       { model: Team, as: 'homeTeam' },
       { model: Team, as: 'awayTeam' },
     ],
     order: [['matchTime', 'ASC']],
   });
 
-  res.status(200).json({ success: true, data: matches });
+  const viewer = await loadViewer(req.userId);
+  const data = matches
+    .filter((m) => m.Round && m.Round.League && canViewLeague(m.Round.League, viewer))
+    .map((m) => { const j = m.toJSON(); delete j.Round.League; return j; });
+
+  res.status(200).json({ success: true, data });
 });
 
 // GET /api/matches/:id
 const getMatchById = asyncHandler(async (req, res) => {
   const match = await Match.findByPk(req.params.id, {
     include: [
-      { model: Round, include: [{ model: League, include: [{ model: Season }] }] },
+      { model: Round, include: [{ model: League, attributes: ['id', 'name', 'type', 'seasonId'], include: [{ model: Season, attributes: ['id', 'name', 'type', 'image'] }] }] },
       { model: Team, as: 'homeTeam' },
       { model: Team, as: 'awayTeam' },
     ],
   });
   if (!match) throw new ApiError(404, 'Zápas nebol nájdený.');
+  if (!match.Round || !(await canViewLeagueId(match.Round.leagueId, req.userId))) throw new ApiError(403, 'Táto súťaž je súkromná.');
   res.status(200).json({ success: true, data: match });
 });
 
@@ -104,18 +110,20 @@ const createMatch = asyncHandler(async (req, res) => {
   if (!roundId || !homeTeamId || !awayTeamId || !matchTime) {
     throw new ApiError(400, 'Vyplň kolo, oba tímy aj čas zápasu.');
   }
-  if (homeTeamId === awayTeamId) {
+  if (Number(homeTeamId) === Number(awayTeamId)) {
     throw new ApiError(400, 'Domáci a hosťujúci tím nemôžu byť rovnaké.');
   }
 
   const round = await Round.findByPk(roundId, {
-    include: [{ model: League, include: [{ model: Season, attributes: ['id', 'creatorId'] }] }],
+    include: [{ model: League, include: [{ model: Season, attributes: ['id', 'creatorId', 'ended', 'endDate'] }] }],
   });
   if (!round) throw new ApiError(404, 'Kolo nebolo nájdené.');
 
   if (!(await canManageMatch({ Round: round }, userId))) {
     throw new ApiError(403, 'Nemáš oprávnenie vytvoriť zápas v tomto kole.');
   }
+  if (round.League.templateId) throw new ApiError(400, 'Liga zo šablóny — zápasy sa nedajú pridávať.');
+  if (isLeagueLocked(round.League)) throw new ApiError(400, 'Liga je ukončená — zápasy sa nedajú pridávať.');
 
   const [homeTeam, awayTeam] = await Promise.all([Team.findByPk(homeTeamId), Team.findByPk(awayTeamId)]);
   if (!homeTeam || !awayTeam) throw new ApiError(404, 'Jeden alebo oba tímy neboli nájdené.');
@@ -168,7 +176,7 @@ const updateMatch = asyncHandler(async (req, res) => {
   if (match.sourceMatchId && (homeTeamId || awayTeamId || matchTime || status)) {
     throw new ApiError(400, 'Zápas je prevzatý z oficiálnej súťaže — tímy, čas aj výsledok sa preberajú automaticky.');
   }
-  if (homeTeamId && awayTeamId && homeTeamId === awayTeamId) {
+  if (Number(homeTeamId || match.homeTeamId) === Number(awayTeamId || match.awayTeamId)) {
     throw new ApiError(400, 'Domáci a hosťujúci tím nemôžu byť rovnaké.');
   }
   if (homeTeamId) match.homeTeamId = homeTeamId;

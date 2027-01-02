@@ -68,7 +68,7 @@ const { myTipsPage } = require('../controllers/myTipsPage.controller');
 // (PWA štartuje na /?src=pwa), pošleme ho rovno do centra — bez toho by videl
 // marketingovú úvodku. Priamy vstup na "/" (klik na logo) zostáva funkčný.
 router.get('/', attachUser, (req, res, next) => {
-  if (req.userId && req.query.src === 'pwa') return res.redirect('/my');
+  if (req.userId && req.query.src === 'pwa') return res.redirect('/app/home');
   return next();
 }, homePage);
 

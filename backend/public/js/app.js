@@ -51,29 +51,18 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.hidden = true; }, err ? 3500 : 2000);
   }
-  function haptic(ms) { try { if (navigator.vibrate) navigator.vibrate(ms || 8); } catch (e) { /* nič */ } }
+  function haptic(ms) { try { if (navigator.vibrate && !(navigator.userActivation && !navigator.userActivation.hasBeenActive)) navigator.vibrate(ms || 8); } catch (e) { /* nič */ } }
   window.tifoApp = { api: api, toast: toast, haptic: haptic };
+
+  // Poznač, že na tomto zariadení sa používa appka — service worker podľa toho
+  // otvára notifikácie v appkovom dizajne (sessionStorage nevidí).
+  try { caches.open('tifo-app').then(function (c) { return c.put('/__app', new Response(String(Date.now()))); }).catch(function () {}); } catch (e) { /* nič */ }
 
   // ------------------------------------------- jedna obrazovka na jednu vec
   // Odkazy na webové stránky, ktoré majú v appke vlastnú obrazovku, vedú
   // rovno na ňu (bez preblikutia starej stránky). Záloha je presmerovanie
   // v partials/app-detect.ejs.
-  var APP_URL = { '/': '/app', '/my': '/app', '/profile': '/app/profil', '/notifications': '/app/notifikacie',
-    '/moje-tipy': '/app/tipovat', '/leaderboards': '/app/rebricky' };
-  function appUrl(href) {
-    if (!href || href.charAt(0) !== '/') return null;
-    var m = /^\/leagues\/(\d+)\/?(?:[?#].*)?$/.exec(href);
-    if (m) return '/app/liga/' + m[1];
-    m = /^\/rounds\/(\d+)(?:\/results)?\/?(?:[?#].*)?$/.exec(href);
-    if (m) return '/app/kolo/' + m[1];
-    m = /^\/seasons\/(\d+)\/leaderboard\/?(?:[?#].*)?$/.exec(href);
-    if (m) return '/app/sezona/' + m[1] + '#rebricek';
-    m = /^\/seasons\/(\d+)\/?(?:[?#].*)?$/.exec(href);
-    if (m) return '/app/sezona/' + m[1];
-    m = /^\/seasons\/(\d+)\/zapasy\/?(?:[?#].*)?$/.exec(href);
-    if (m) return '/app/tipovat?sezona=' + m[1];
-    return APP_URL[href.split(/[?#]/)[0]] || null;
-  }
+  function appUrl(href) { return window.tifoAppUrl ? window.tifoAppUrl(href) : null; }
   function fixLink(a) {
     var to = appUrl(a.getAttribute('href'));
     if (to) a.setAttribute('href', to);
@@ -600,6 +589,15 @@
           if (errEl) { errEl.textContent = err.message; errEl.hidden = false; } else toast(err.message, true);
         });
     };
+    // pripojenie do ligy priamo zo zoznamu líg sezóny
+    document.querySelectorAll('[data-join-code]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        b.disabled = true;
+        api('/api/app/join', { method: 'POST', body: { code: b.getAttribute('data-join-code') } })
+          .then(function (r) { haptic(14); toast(TL.joinedLeague || TL.joined); setTimeout(function () { location.href = r.redirect; }, 500); })
+          .catch(function (err) { b.disabled = false; haptic(40); toast(err.message, true); });
+      });
+    });
     var now = document.querySelector('[data-liga-join-now],[data-sez-join]');
     if (now) now.addEventListener('click', function () { doJoin({ code: now.getAttribute('data-code') || now.getAttribute('data-sez-join') }, now); });
     var jf = document.querySelector('[data-liga-join],[data-sez-join-pw]');

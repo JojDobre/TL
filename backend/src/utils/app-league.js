@@ -66,41 +66,54 @@ async function checkPassword(hash, password) {
   if (!(await bcrypt.compare(String(password), hash || ''))) throw new AppLeagueError('badPassword', 401, { needPassword: true });
 }
 
-// Pridanie cez kód (ID ligy alebo kód sezóny). Vracia { leagueId } alebo
-// { seasonId } (kód sezóny s viacerými ligami — hráč si ligu vyberie na webe).
+// Pripojenie do konkrétnej ligy. Heslo sa pýta len od nečlena.
+async function joinLeague(userId, league, password) {
+  if (!league || !league.active || league.isTemplate || !league.seasonId) throw new AppLeagueError('notFound', 404);
+  if (isLeagueLocked(league)) throw new AppLeagueError('ended');
+  const already = await UserLeague.findOne({ where: { userId, leagueId: league.id } });
+  if (!already && league.hasPassword) await checkPassword(league.password, password);
+  const created = await addMember(league, userId);
+  return { leagueId: league.id, seasonId: league.seasonId, created };
+}
+
+// Pripojenie do sezóny. Ak má sezóna jedinú voľne prístupnú ligu, hráč sa
+// pridá rovno aj do nej (bez členstva v lige sa nedá tipovať). Vracia
+// leagueId, keď hráč skončil v lige, inak len seasonId (ligu si vyberie).
+async function joinSeason(userId, season, password) {
+  if (!season) throw new AppLeagueError('notFound', 404);
+  if (isSeasonLocked(season)) throw new AppLeagueError('ended');
+  const already = await UserSeason.findOne({ where: { userId, seasonId: season.id } });
+  if (!already && season.hasPassword) await checkPassword(season.password, password);
+
+  const leagues = await League.findAll({ where: { seasonId: season.id, isTemplate: false, active: true } });
+  const only = leagues.length === 1 && !leagues[0].ended ? leagues[0] : null;
+  // Turnaj (sezóna = jedna liga): heslo môže mať len liga — kód sezóny ho
+  // nesmie obísť. Ak heslo práve sedelo na sezóne, je to to isté heslo.
+  if (only && season.mode === 'standalone' && only.hasPassword && !season.hasPassword) {
+    const inLeague = await UserLeague.findOne({ where: { userId, leagueId: only.id } });
+    if (!inLeague) await checkPassword(only.password, password);
+  }
+  if (only && (season.mode === 'standalone' || !only.hasPassword)) {
+    const created = await addMember(only, userId);
+    return { leagueId: only.id, seasonId: season.id, created };
+  }
+  await UserSeason.findOrCreate({
+    where: { userId, seasonId: season.id },
+    defaults: { userId, seasonId: season.id, role: 'player', joinedAt: new Date() },
+  });
+  return { seasonId: season.id, created: !already };
+}
+
+const normalizeCode = (raw) => String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+
+// Pridanie cez kód: najprv ID ligy, potom pozývací kód sezóny.
 async function joinByCode(userId, rawCode, password) {
-  const code = String(rawCode || '').trim().toUpperCase().replace(/\s+/g, '');
+  const code = normalizeCode(rawCode);
   if (!code) throw new AppLeagueError('emptyCode');
   if (code.length > 32) throw new AppLeagueError('notFound', 404);
-
   const league = await League.findOne({ where: { joinCode: code, isTemplate: false }, include: [{ model: Season }] });
-  if (league) {
-    if (!league.active) throw new AppLeagueError('notFound', 404);
-    if (isLeagueLocked(league)) throw new AppLeagueError('ended');
-    const already = await UserLeague.findOne({ where: { userId, leagueId: league.id } });
-    if (!already && league.hasPassword) await checkPassword(league.password, password);
-    const created = await addMember(league, userId);
-    return { leagueId: league.id, created };
-  }
-
-  const season = await Season.findOne({ where: { inviteCode: code } });
-  if (season) {
-    if (isSeasonLocked(season)) throw new AppLeagueError('ended');
-    const already = await UserSeason.findOne({ where: { userId, seasonId: season.id } });
-    if (!already && season.hasPassword) await checkPassword(season.password, password);
-    await UserSeason.findOrCreate({
-      where: { userId, seasonId: season.id },
-      defaults: { userId, seasonId: season.id, role: 'player', joinedAt: new Date() },
-    });
-    // sezóna s jedinou ligou → rovno do ligy
-    const leagues = await League.findAll({ where: { seasonId: season.id, isTemplate: false, active: true }, attributes: ['id', 'seasonId', 'hasPassword', 'ended', 'name'] });
-    if (leagues.length === 1 && !leagues[0].hasPassword && !leagues[0].ended) {
-      const created = await addMember(leagues[0], userId);
-      return { leagueId: leagues[0].id, created };
-    }
-    return { seasonId: season.id, created: !already };
-  }
-  throw new AppLeagueError('notFound', 404);
+  if (league && league.active) return joinLeague(userId, league, password);
+  return joinSeason(userId, await Season.findOne({ where: { inviteCode: code } }), password);
 }
 
 // Verejné oficiálne ligy, do ktorých sa dá pridať jedným ťuknutím.
@@ -216,5 +229,5 @@ async function createLeague(userId, { name, templateId, tipType, password }) {
 }
 
 module.exports = {
-  AppLeagueError, joinByCode, joinOfficial, listOfficial, listTemplates, createAllowance, createLeague, NAME_MAX,
+  AppLeagueError, joinByCode, joinLeague, joinSeason, normalizeCode, joinOfficial, listOfficial, listTemplates, createAllowance, createLeague, NAME_MAX,
 };

@@ -110,6 +110,8 @@ Aplikácia beží na `http://localhost:5000` — odtiaľ sa otvárajú všetky s
 | `npm run seed:teams` | Voliteľné naseedovanie tímov samostatne |
 | `npm run migrate` | Spustí databázové migrácie (bežia aj automaticky pri štarte) |
 | `npm run check` | Kontrola kódu pred nasadením (syntax JS, EJS šablóny) |
+| `npm test` | Integračné testy cez HTTP (pripájanie, súkromie, tipy, šablóny). Potrebujú databázu `tiperliga_test` — **pri každom spustení ju celú zmažú** |
+| `npm run test:mobile` | Testy appky v mobilnom prehliadači (databáza `tiperliga_test_mobile`, Chromium z `npx playwright install chromium`) |
 | `npm run bots:tick` | Jeden krok simulovaných hráčov (boti len vstupujú do oficiálnych sezón a tipujú) |
 
 ## Testovacie účty

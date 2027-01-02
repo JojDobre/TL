@@ -13,7 +13,9 @@
 
   // Je používateľ prihlásený? Zistíme z prítomnosti zvončeka (navbar ho renderuje
   // len prihláseným). Tým sa vyhneme registrácii push pre neprihlásených.
-  function isLoggedIn() { return !!document.querySelector('[data-bell]'); }
+  // Obrazovky appky zvonček nemajú — tam o prihlásení hovorí spodná lišta.
+  function isLoggedIn() { return !!document.querySelector('[data-bell]') || isAppScreen(); }
+  function isAppScreen() { return document.body.classList.contains('a-screen') && document.body.getAttribute('data-screen') !== 'welcome'; }
 
   // ---- pomocník: base64url VAPID kľúč → Uint8Array ----
   function urlBase64ToUint8Array(base64String) {
@@ -75,7 +77,10 @@
         });
       })
       .then(function (sub) {
-        return postJSON('/api/push/subscribe', sub.toJSON ? sub.toJSON() : sub).then(function () { return sub; });
+        return postJSON('/api/push/subscribe', sub.toJSON ? sub.toJSON() : sub).then(function (r) {
+          if (!r.ok) throw new Error('Upozornenia sa nepodarilo zapnúť. Skús to znova.');
+          return sub;
+        });
       });
   }
 
@@ -116,7 +121,7 @@
   var DISMISS_KEY = 'tifo-push-dismissed';
 
   function shouldOfferPrompt() {
-    if (!SUPPORTED || !isLoggedIn()) return false;
+    if (!SUPPORTED || !isLoggedIn() || isAppScreen()) return false;   // appka má vlastnú výzvu
     if (Notification.permission !== 'default') return false; // už rozhodol
     if (localStorage.getItem(DISMISS_KEY)) return false;      // banner zamietnutý
     return true;

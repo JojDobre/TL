@@ -11,8 +11,10 @@ const { deleteLeague } = require('../utils/delete.util');
 const { SPORTS, COUNTRIES } = require('../utils/team.constants');
 const { asyncHandler } = require('../middleware/error.middleware');
 const { leagueLeaderboard } = require('../utils/standings.util');
+const appLeague = require('../utils/app-league');
+const { isLeagueLocked } = require('../utils/league.utils');
+const { canViewLeagueId } = require('../utils/access.util');
 const { adminMayLeave, stopCompeting } = require('../utils/stop-competing');
-const notify = require('../utils/notification.service');
 const achievements = require('../utils/achievement.engine');
 
 const DEFAULT_SCORING = { exactScore: 10, correctGoals: 1, correctWinner: 3, goalDifference: 2 };
@@ -44,7 +46,7 @@ function roundStatus(round) {
 const leagueDetailPage = asyncHandler(async (req, res) => {
   const league = await League.findByPk(req.params.id, {
     include: [
-      { model: Season, attributes: ['id', 'name', 'creatorId', 'mode', 'showRules', 'showNews', 'image'] },
+      { model: Season, attributes: ['id', 'name', 'creatorId', 'mode', 'showRules', 'showNews', 'image', 'ended', 'endDate'] },
       { model: Round, attributes: ['id', 'name', 'description', 'startDate', 'endDate', 'active', 'createdAt'] },
     ],
   });
@@ -60,25 +62,7 @@ const leagueDetailPage = asyncHandler(async (req, res) => {
   // SÚKROMIE: obsah ligy (kolá, zápasy, rebríček) podlieha heslu jej SEZÓNY.
   // Nečlen heslovanej sezóny sa cez priamu URL ligy k obsahu nedostane —
   // presmerujeme ho na detail sezóny, kde je zamknutá obrazovka s poľom na heslo.
-  {
-    const seasonRow = await Season.findByPk(league.seasonId, { attributes: ['id', 'hasPassword', 'creatorId'] });
-    if (seasonRow && seasonRow.hasPassword) {
-      const uid = req.userId ? Number(req.userId) : null;
-      let allowed = false;
-      if (uid) {
-        if (seasonRow.creatorId === uid || league.creatorId === uid) allowed = true;
-        else {
-          const [sm, lm, u] = await Promise.all([
-            UserSeason.findOne({ where: { userId: uid, seasonId: seasonRow.id } }),
-            UserLeague.findOne({ where: { userId: uid, leagueId: league.id } }),
-            User.findByPk(uid, { attributes: ['role'] }),
-          ]);
-          allowed = !!(sm || lm || (u && u.role === 'admin'));
-        }
-      }
-      if (!allowed) return res.redirect(`/seasons/${seasonRow.id}`);
-    }
-  }
+  if (league.seasonId && !(await canViewLeagueId(league.id, req.userId))) return res.redirect(`/seasons/${league.seasonId}`);
 
   const meId = req.userId || null;
 
@@ -162,10 +146,7 @@ const leagueDetailPage = asyncHandler(async (req, res) => {
 
   // môže prihlásený spravovať ligu? (tvorca ligy/sezóny, admin sezóny, glob. admin)
   let canManage = false;
-  let isSeasonMember = false;
   if (meId) {
-    const sRole = await UserSeason.findOne({ where: { userId: meId, seasonId: league.seasonId } });
-    isSeasonMember = !!sRole;
     // rovnaké oprávnenie ako isLeagueManager (POST akcie) — tlačidlá správy
     // vidí presne ten, kto ich smie použiť
     canManage = await isLeagueManager(league, meId);
@@ -176,7 +157,7 @@ const leagueDetailPage = asyncHandler(async (req, res) => {
     rounds,
     leaderboard,
     isMember: !!myMembership,
-    isSeasonMember,
+    canJoin: !myMembership && league.active && !league.isTemplate && !isLeagueLocked(league),
     isCreator: league.creatorId === meId,
     mySeasonCard: req._standaloneView && myMembership && league.Season
       ? await require('./appPage.controller')._internal.seasonShareFor(require('../utils/app-i18n').forLang('sk'), meId, league.Season).then((r) => (r ? r.card : null)).catch(() => null)
@@ -194,57 +175,20 @@ const leagueDetailPage = asyncHandler(async (req, res) => {
 
 // POST /leagues/join — pripojenie do ligy z formulára (page) alebo fetch (modal)
 const joinLeagueSubmit = asyncHandler(async (req, res) => {
-  const { joinCode, password } = req.body;
-  const userId = Number(req.session.userId);
+  const { joinedUrl, joinMessage } = require('./page.controller');
   // fetch z modalu posiela x-requested-with / accept: application/json → chceme JSON odpovede
   const wantsJson = (req.headers['x-requested-with'] === 'fetch')
     || (req.headers.accept || '').includes('application/json');
-  const fail = (status, message) => {
-    if (wantsJson) return res.status(status).json({ success: false, message });
-    return res.redirect('/leagues/' + (league ? league.id : ''));
-  };
-
-  if (!userId) {
-    if (wantsJson) return res.status(401).json({ success: false, message: 'Musíš byť prihlásený.' });
-    return res.redirect('/login');
+  const joinCode = appLeague.normalizeCode(req.body.joinCode);
+  const league = await League.findOne({ where: { joinCode, isTemplate: false }, include: [{ model: Season }] });
+  try {
+    const dest = await joinedUrl(await appLeague.joinLeague(Number(req.session.userId), league, req.body.password));
+    return wantsJson ? res.json({ success: true, redirect: dest }) : res.redirect(dest);
+  } catch (e) {
+    if (!(e instanceof appLeague.AppLeagueError)) throw e;
+    if (wantsJson) return res.status(e.status).json({ success: false, needPassword: !!e.needPassword, message: joinMessage(e) });
+    return res.redirect(league ? '/leagues/' + league.id : '/seasons');
   }
-
-  const league = await League.findOne({ where: { joinCode: (joinCode || '').trim().toUpperCase() } });
-  if (!league || !league.active) {
-    if (wantsJson) return res.status(404).json({ success: false, message: 'Liga sa nenašla.' });
-    return res.redirect('/seasons');
-  }
-
-  // ak má heslo, over ho — pri zlom hesle chyba do modalu (JSON) alebo redirect späť
-  if (league.hasPassword) {
-    const ok = password && await bcrypt.compare(password, league.password || '');
-    if (!ok) return fail(401, 'Nesprávne heslo. Skús to znova.');
-  }
-
-  // findOrCreate: ak už členstvo existuje, nič nevytvára (žiadny duplicitný PRIMARY)
-  const [, leagueCreated] = await UserLeague.findOrCreate({
-    where: { userId, leagueId: league.id },
-    defaults: { userId, leagueId: league.id, role: 'player', joinedAt: new Date() },
-  });
-  // členstvo v sezóne tiež cez findOrCreate
-  await UserSeason.findOrCreate({
-    where: { userId, seasonId: league.seasonId },
-    defaults: { userId, seasonId: league.seasonId, role: 'player', joinedAt: new Date() },
-  });
-
-  // notifikácia ostatným členom — len ak naozaj pribudol nový člen
-  if (leagueCreated) {
-    const joiner = await User.findByPk(userId, { attributes: ['username'] });
-    await notify.memberJoined(league, userId, joiner ? joiner.username : null);
-  }
-
-  // standalone liga: detail žije na /seasons/:id (turnaj), nie /leagues/:id
-  const parentSeason = await Season.findByPk(league.seasonId, { attributes: ['id', 'mode'] });
-  const dest = (parentSeason && parentSeason.mode === 'standalone')
-    ? '/seasons/' + league.seasonId
-    : '/leagues/' + league.id;
-  if (wantsJson) return res.json({ success: true, redirect: dest });
-  res.redirect(dest);
 });
 
 // GET /leagues/create?season=:id — formulár na vytvorenie ligy
@@ -285,7 +229,11 @@ const createLeagueSubmit = asyncHandler(async (req, res) => {
   if (!userId) return res.redirect('/login');
 
   const season = await Season.findByPk(seasonId, { attributes: ['id', 'name', 'creatorId', 'ended', 'endDate'] });
-  const renderErr = (msg) => res.status(400).render('createLeague', { season: season ? season.toJSON() : { id: seasonId, name: '' }, error: msg });
+  const renderErr = async (msg) => res.status(400).render('createLeague', {
+    season: season.toJSON(),
+    templates: await League.findAll({ where: availableTemplateWhere(), attributes: ['id', 'name', 'description'], order: [['name', 'ASC']], raw: true }),
+    error: msg,
+  });
 
   if (!season) return res.redirect('/seasons');
   if (isSeasonLocked(season)) return renderErr('Sezóna je ukončená — nedajú sa v nej vytvárať ligy.');
@@ -438,7 +386,10 @@ const editLeagueSubmit = asyncHandler(async (req, res) => {
     || (user && user.role === 'admin');
   if (!allowed) return res.status(403).render('error-page', { message: 'Nemáš oprávnenie upraviť túto ligu.' });
 
-  const renderErr = (msg) => res.status(400).render('editLeague', { league: { ...league.toJSON(), scoringSystem: league.scoringSystem || {} }, error: msg });
+  const renderErr = (msg) => res.status(400).render('editLeague', {
+    league: { ...league.toJSON(), scoringSystem: league.scoringSystem || {} },
+    sports: SPORTS, countries: COUNTRIES, isClone: !!league.templateId, error: msg,
+  });
   if (!name || !name.trim()) return renderErr('Názov ligy je povinný.');
 
   league.name = name.trim();
